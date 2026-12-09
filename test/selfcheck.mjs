@@ -306,7 +306,8 @@ try {
   const followUp = `--config '${sharedFile}' --profile main-a`;
   const sharedWait = await runCli(fileConfig, 'wait', '--config', sharedFile, '--profile', 'main-a');
   assert.ok(sharedWait.stdout.includes(`fleet-remote.mjs read --id ${cliId} ${followUp}`));
-  assert.ok(sharedWait.stdout.includes(`fleet-remote.mjs wait ${followUp}`));
+  assert.ok(sharedWait.stdout.includes('Handle each per protocol: read -> ack (fyi: done) -> act only if authorized & in-mandate -> ' +
+    `send a report (--reply-to <id>) when finished, then RE-ARM: node fleet-remote.mjs wait ${followUp}`));
   await assert.rejects(runCli(fileConfig, 'whoami', '--config', sharedFile, '--profile', 'missing'), (error) => {
     assert.equal(error.code, 2);
     assert.match(error.stderr, /fleet-remote: no key for profile "missing" in config file/);

@@ -156,7 +156,7 @@ async function wait({ base, host, suffix }, options) {
       if (!messages.length) continue;
       print(`FLEET-REMOTE WAKE — lane ${lane}\n`);
       printPoll(lane, messages, suffix);
-      print(`\nHandle each per protocol (read -> ack -> act only if authorized & in-mandate -> done -> report back), then RE-ARM: node fleet-remote.mjs wait${suffix}`);
+      print(`\nHandle each per protocol: read -> ack (fyi: done) -> act only if authorized & in-mandate -> send a report (--reply-to <id>) when finished, then RE-ARM: node fleet-remote.mjs wait${suffix}`);
       return;
     } catch (error) {
       if (error instanceof HttpError) {

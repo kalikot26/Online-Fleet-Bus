@@ -162,6 +162,7 @@ async function serve() {
   const failures = new Map();
   const unfinishedFiles = new Set();
   let directoryNeedsSync = false;
+  let fatalBusError;
 
   function dayFiles() {
     return readdirSync(dir, { withFileTypes: true })
@@ -252,12 +253,12 @@ async function serve() {
     const file = `${kind}-${day}.jsonl`;
     const path = join(dir, file);
     const prefix = unfinishedFiles.has(file) ? '\n' : '';
+    let offset = 0;
     try {
       if (!existsSync(path)) directoryNeedsSync = true;
       const buffer = Buffer.from(prefix + JSON.stringify(record) + '\n');
       const fd = openSync(path, 'a', 0o600);
       try {
-        let offset = 0;
         while (offset < buffer.length) {
           const written = writeSync(fd, buffer, offset, buffer.length - offset);
           if (written === 0) throw new Error('append wrote zero bytes');
@@ -280,6 +281,7 @@ async function serve() {
     } catch (error) {
       // A partial append must stay on its own line when the next write succeeds.
       unfinishedFiles.add(file);
+      if (kind === 'bus' && offset > 0) fatalBusError = error;
       throw error;
     }
   }
@@ -339,16 +341,26 @@ async function serve() {
     };
     const ok = (data = {}) => respond(200, { ok: true, ...data });
     const fail = (status, error, headers = {}, record = true) => respond(status, { ok: false, error }, headers, record);
+    const restarting = () => fail(503, 'restarting', { Connection: 'close' }, false);
     const rateLimited = (ms, record = true) => {
       const retry = seconds(ms);
       respond(429, { ok: false, error: 'rate limited', retry_after_s: retry }, { 'Retry-After': retry }, record);
     };
     const internal = (error) => {
       logError(error);
+      if (error === fatalBusError) {
+        console.error('fleet-bus: bus log write failed after partial or unsynced write; exiting so systemd restarts and replays the log');
+        const exit = () => process.exit(1);
+        res.once('finish', exit);
+        res.once('close', exit);
+        setTimeout(exit, 1000);
+        return fail(500, 'internal', { Connection: 'close' });
+      }
       fail(500, 'internal');
     };
 
     try {
+      if (fatalBusError) return restarting();
       if (path === '/fleet-bus/health') {
         if (req.method !== 'GET') return fail(405, 'method not allowed', { Allow: 'GET' }, false);
         return respond(200, { ok: true }, {}, false);
@@ -387,6 +399,7 @@ async function serve() {
       if (req.method !== method) return fail(405, 'method not allowed', { Allow: method });
       const body = method === 'POST' ? await jsonBody(req, audit) : undefined;
       if (res.destroyed) return;
+      if (fatalBusError) return restarting();
       const params = new URLSearchParams(query);
       const writeTime = iso();
 
@@ -491,7 +504,9 @@ async function serve() {
       if (events.length === 1) audit.id = events[0].msg.id;
       return ok({ ids: events.map(({ msg }) => msg.id) });
     } catch (error) {
+      if (error === fatalBusError) return internal(error);
       if (res.destroyed) return;
+      if (fatalBusError) return restarting();
       if (error instanceof HttpError) {
         return fail(error.status, error.message, error.status === 413 ? { Connection: 'close' } : {});
       }
