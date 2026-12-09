@@ -33,9 +33,11 @@ Lane names are stable. Keys travel with the role across sessions.
 - nginx limits each client to 10 requests per second with a burst of 20. It keys
   the limit on `CF-Connecting-IP`. Only Cloudflare can reach port 443, so nginx
   can trust that header at the HTTPS edge.
-- UTC day files are append-only. Retention defaults to 30 days. The audit records
-  request metadata without message contents or bearer keys. It records the
-  request that triggers an IP block and skips subsequent requests during it.
+- UTC day files are append-only. The service calls `fsync` after each append.
+  Retention defaults to 30 days. The audit records request metadata without
+  message contents or bearer keys. It records the request that triggers an IP
+  block and skips subsequent failed authentication from that IP during the block.
+  Valid keys from the same IP still work.
 
 ## Install
 
@@ -144,7 +146,8 @@ node fleet-remote.mjs help
 ```
 
 Use `--body-file` or stdin for longer messages. `ack` sends a receipt and marks
-the original done. Use `done` for FYI and incoming receipts.
+the original done. Use `done` for FYI and incoming receipts. `read`, `done`, and
+`ack` return `404` once the message is done or expired.
 
 Run `wait` as a background task. A second wait for the same lane prints
 `already listening` and exits. On `FLEET-REMOTE WAKE`, follow the lane protocol

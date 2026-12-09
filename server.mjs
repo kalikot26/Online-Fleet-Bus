@@ -1,6 +1,8 @@
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { appendFileSync, createReadStream, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import {
+  closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeSync,
+} from 'node:fs';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -44,6 +46,7 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const string = (value, max, min = 0) => typeof value === 'string' && value.length >= min && value.length <= max;
 const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
 const validTime = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const expired = (msg, now = Date.now()) => now >= Date.parse(msg.ts) + (EXPIRY[msg.type] ?? Infinity);
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -158,23 +161,34 @@ async function serve() {
   const waiters = new Map();
   const failures = new Map();
   const unfinishedFiles = new Set();
+  let directoryNeedsSync = false;
 
   function dayFiles() {
     return readdirSync(dir, { withFileTypes: true })
       .filter((file) => file.isFile() && FILE.test(file.name)).map((file) => file.name).sort();
   }
 
+  function removeMessage(id, lane) {
+    messages.delete(id);
+    inboxes.get(lane)?.delete(id);
+  }
+
+  function pendingEntry(id, now) {
+    const entry = messages.get(id);
+    if (!entry || !expired(entry.msg, now)) return entry;
+    removeMessage(id, entry.msg.to);
+  }
+
   function apply(event, day) {
     if (event.op === 'msg') {
       const { msg } = event;
-      messages.set(msg.id, { msg, day, done: false });
+      if (expired(msg)) return;
+      messages.set(msg.id, { msg, day });
       if (!inboxes.has(msg.to)) inboxes.set(msg.to, new Set());
       inboxes.get(msg.to).add(msg.id);
     } else {
       const entry = messages.get(event.id);
-      if (entry?.msg.to !== event.lane) return;
-      entry.done = true;
-      inboxes.get(event.lane)?.delete(event.id);
+      if (entry?.msg.to === event.lane) removeMessage(event.id, event.lane);
     }
   }
 
@@ -194,21 +208,21 @@ async function serve() {
       }
     }
     for (const [id, { msg, day }] of messages) {
-      if (!deletedDays.has(day)) continue;
-      messages.delete(id);
-      inboxes.get(msg.to)?.delete(id);
+      if (deletedDays.has(day)) removeMessage(id, msg.to);
     }
   }
 
-  function replayEventValid(event) {
+  function replayEventValid(event, batchIds) {
     if (event?.op === 'done') {
       return matches(ID, event.id) && matches(LANE, event.lane) && validTime(event.ts);
     }
     const msg = event?.msg;
-    return event?.op === 'msg' && object(msg) && matches(ID, msg.id) && !messages.has(msg.id) &&
+    const valid = event?.op === 'msg' && object(msg) && matches(ID, msg.id) && !messages.has(msg.id) && !batchIds?.has(msg.id) &&
       matches(LANE, msg.from) && matches(LANE, msg.to) && validTime(msg.ts) && textValid(msg) &&
       object(msg.refs) && refsValid({ ...msg.refs, branch: msg.refs.branch ?? '', pr: msg.refs.pr ?? '' }) &&
       (msg.reply_to === null || matches(ID, msg.reply_to));
+    if (valid) batchIds?.add(msg.id);
+    return valid;
   }
 
   retain();
@@ -222,18 +236,46 @@ async function serve() {
       if (!line.trim()) continue;
       let event;
       try { event = JSON.parse(line); } catch { /* counted below */ }
-      if (replayEventValid(event)) apply(event, day);
+      if (event?.op === 'batch') {
+        const ids = new Set();
+        if (Array.isArray(event.events) && event.events.length && event.events.every((item) => replayEventValid(item, ids))) {
+          for (const item of event.events) apply(item, day);
+        } else malformed++;
+      } else if (replayEventValid(event)) apply(event, day);
       else malformed++;
     }
     if (lastByte !== 10) unfinishedFiles.add(file);
   }
   if (malformed) console.error(`fleet-bus replay ignored ${malformed} malformed line(s)`);
 
-  function append(kind, records, day) {
+  function append(kind, record, day) {
     const file = `${kind}-${day}.jsonl`;
+    const path = join(dir, file);
     const prefix = unfinishedFiles.has(file) ? '\n' : '';
     try {
-      appendFileSync(join(dir, file), prefix + records.map((record) => JSON.stringify(record) + '\n').join(''), { mode: 0o600 });
+      if (!existsSync(path)) directoryNeedsSync = true;
+      const buffer = Buffer.from(prefix + JSON.stringify(record) + '\n');
+      const fd = openSync(path, 'a', 0o600);
+      try {
+        let offset = 0;
+        while (offset < buffer.length) {
+          const written = writeSync(fd, buffer, offset, buffer.length - offset);
+          if (written === 0) throw new Error('append wrote zero bytes');
+          offset += written;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      if (directoryNeedsSync) {
+        try {
+          const dirFd = openSync(dir, 'r');
+          try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+        } catch (error) {
+          if (process.platform !== 'win32') throw error;
+        }
+        directoryNeedsSync = false;
+      }
       unfinishedFiles.delete(file);
     } catch (error) {
       // A partial append must stay on its own line when the next write succeeds.
@@ -246,9 +288,8 @@ async function serve() {
     const now = Date.now();
     const result = [];
     for (const id of inboxes.get(lane) ?? []) {
-      const { msg } = messages.get(id);
-      if (actionable && msg.type === 'fyi') continue;
-      if (now >= Date.parse(msg.ts) + (EXPIRY[msg.type] ?? Infinity)) continue;
+      const msg = pendingEntry(id, now)?.msg;
+      if (!msg || (actionable && msg.type === 'fyi')) continue;
       result.push(msg);
     }
     return result.sort((a, b) => a.ts.localeCompare(b.ts));
@@ -265,7 +306,7 @@ async function serve() {
 
   function save(events, ts) {
     const day = ts.slice(0, 10);
-    append('bus', events, day);
+    append('bus', events.length === 1 ? events[0] : { op: 'batch', events }, day);
     for (const event of events) apply(event, day);
     for (const { msg } of events) {
       if (msg && msg.type !== 'fyi') waiters.get(msg.to)?.();
@@ -283,13 +324,15 @@ async function serve() {
     const query = queryAt === -1 ? '' : req.url.slice(queryAt + 1);
     const action = path.startsWith('/fleet-bus/v1/') ? path.slice('/fleet-bus/v1/'.length) : '';
     const audit = { ip: clientIp(req), lane: null, action: 'auth' };
-    let audited = false;
     const respond = (status, data, headers = {}, record = true) => {
       if (res.destroyed || res.writableEnded) return;
       if (record) {
-        audited = true;
         const ts = iso();
-        append('audit', [{ ts, ...audit, status }], ts.slice(0, 10));
+        try {
+          append('audit', { ts, ...audit, status }, ts.slice(0, 10));
+        } catch (error) {
+          console.error(`fleet-bus: audit write failed: ${error.message}`);
+        }
       }
       res.writeHead(status, { ...HEADERS, ...headers });
       res.end(JSON.stringify(data));
@@ -302,12 +345,7 @@ async function serve() {
     };
     const internal = (error) => {
       logError(error);
-      try {
-        fail(500, 'internal', {}, !audited);
-      } catch (auditError) {
-        logError(auditError);
-        fail(500, 'internal', {}, false);
-      }
+      fail(500, 'internal');
     };
 
     try {
@@ -317,8 +355,6 @@ async function serve() {
       }
 
       if (!METHODS.has(action)) return fail(404, 'not found', {}, false);
-      const failure = failures.get(audit.ip);
-      if (failure?.until > now) return rateLimited(failure.until - now, false);
       const key = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
       let participant;
       if (key && key.length <= 200) {
@@ -328,6 +364,8 @@ async function serve() {
         }
       }
       if (!participant) {
+        const failure = failures.get(audit.ip);
+        if (failure?.until > now) return rateLimited(failure.until - now, false);
         const recent = failure ?? { attempts: [], until: 0 };
         prune(recent.attempts, now);
         recent.attempts.push(now);
@@ -392,12 +430,11 @@ async function serve() {
       if (action !== 'send') {
         if (!matches(ID, id)) return fail(404, 'not found');
         audit.id = id;
-        const entry = messages.get(id);
+        const entry = pendingEntry(id);
         if (!entry || (entry.msg.to !== lane && !(action === 'read' && entry.msg.from === lane))) {
           return fail(404, 'not found');
         }
         if (action === 'read') return ok({ message: entry.msg });
-        if (entry.done) return ok();
         const done = { op: 'done', id, lane, ts: writeTime };
         if (action === 'done') {
           save([done], writeTime);
@@ -456,11 +493,7 @@ async function serve() {
     } catch (error) {
       if (res.destroyed) return;
       if (error instanceof HttpError) {
-        try {
-          return fail(error.status, error.message, error.status === 413 ? { Connection: 'close' } : {});
-        } catch (auditError) {
-          return internal(auditError);
-        }
+        return fail(error.status, error.message, error.status === 413 ? { Connection: 'close' } : {});
       }
       internal(error);
     }

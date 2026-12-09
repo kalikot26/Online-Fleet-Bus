@@ -86,16 +86,17 @@ async function start(env) {
   child = spawn(process.execPath, [server], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   closed = new Promise((resolve) => child.once('close', resolve));
   child.stderr.on('data', (chunk) => { stderr += chunk; });
-  await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('server startup timed out')), 8000);
     child.on('error', (error) => { clearTimeout(timeout); reject(error); });
     closed.then((code) => { clearTimeout(timeout); reject(new Error(`server exited (${code})\n${stderr}`)); });
     let stdout = '';
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
-      if (!stdout.includes('fleet-bus listening on 127.0.0.1:')) return;
+      const startup = /fleet-bus listening on 127\.0\.0\.1:\d+ \(\d+ participants, (\d+) messages loaded\)/.exec(stdout);
+      if (!startup) return;
       clearTimeout(timeout);
-      resolve();
+      resolve(Number(startup[1]));
     });
   });
 }
@@ -139,12 +140,14 @@ try {
   const ipEntries = beforeBlocked.trim().split('\n').map(JSON.parse).filter((entry) => entry.ip === ip);
   assert.equal(ipEntries.length, 11);
   assert.equal(ipEntries.at(-1).status, 429);
-  for (const key of [keys.mo, 'wrong', 'wrong', 'wrong']) {
+  for (const key of ['wrong', null, 'wrong', 'wrong']) {
     const blocked = await expectStatus(api('whoami', { ip, key }), 429);
     assert.ok(Number(blocked.headers.get('Retry-After')) > 0);
   }
   assert.equal(await readAudit(dataDir), beforeBlocked, 'already-blocked requests must not grow the audit');
-  pass('invalid keys, audited IP block trigger and quiet 429s during the block');
+  const duringBlock = await expectStatus(api('whoami', { ip, lane: 'mo' }), 200);
+  assert.equal(duringBlock.data.lane, 'mo');
+  pass('valid key works during IP block, trigger is audited and blocked failures are quiet');
 
   for (const { lane, name } of participants) {
     const { data } = await expectStatus(api('whoami', { lane }), 200);
@@ -167,7 +170,7 @@ try {
   await expectStatus(api(`read?id=${id}`, { lane: 'kalidot' }), 404);
   await expectStatus(api('done', { lane: 'mo', body: { id } }), 404);
   await expectStatus(api('ack', { lane: 'main-a', body: { id } }), 200);
-  await expectStatus(api('ack', { lane: 'main-a', body: { id } }), 200);
+  await expectStatus(api('ack', { lane: 'main-a', body: { id } }), 404);
   const acks = await poll('mo');
   assert.equal(acks.length, 1);
   assert.equal(acks[0].type, 'ack');
@@ -175,9 +178,9 @@ try {
   assert.equal(acks[0].reply_to, id);
   assert.equal(acks[0].body, 'Received and processing (task) from mo.');
   assert.deepEqual(await poll('main-a'), []);
-  await done('main-a', id);
-  await done('main-a', id);
-  pass('send, poll, read privacy, acknowledgement and idempotent done');
+  for (const lane of ['mo', 'main-a']) await expectStatus(api(`read?id=${id}`, { lane }), 404);
+  await expectStatus(api('done', { lane: 'main-a', body: { id } }), 404);
+  pass('send, poll, read privacy and acknowledgement removes the original');
 
   const spoof = await expectStatus(send('mo', { from: 'kalidot' }), 403);
   assert.equal(spoof.data.error, "from does not match your key's lane");
@@ -202,6 +205,7 @@ try {
   await expectStatus(api('ack', { lane: 'main-a', body: { id: plain, body: keys['main-a'] } }), 422);
   assert.equal((await poll('main-a'))[0].id, plain);
   await done('main-a', plain);
+  await expectStatus(api('done', { lane: 'main-a', body: { id: plain } }), 404);
   pass('secret guard covers subject, body, refs and ack, accepts plain text');
 
   await expectStatus(api('send', { lane: 'mo', raw: 'x'.repeat(17_000) }), 413);
@@ -222,7 +226,10 @@ try {
   await expectStatus(api('send', { lane: 'mo', body: [] }), 400);
   pass('content type, invalid JSON and body limits including chunked uploads');
 
-  for (let attempt = 0; attempt < 3; attempt++) await expectStatus(send('mo', { to: 'mo' }), 200);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { data: { ids: [closedId] } } = await expectStatus(send('mo', { to: 'mo' }), 200);
+    await done('mo', closedId);
+  }
   const limited = await expectStatus(send('mo'), 429);
   assert.match(limited.headers.get('Retry-After'), /^\d+$/);
   assert.equal(limited.data.retry_after_s, Number(limited.headers.get('Retry-After')));
@@ -248,14 +255,21 @@ try {
   const { data: presence } = await expectStatus(api('lanes', { lane: 'main-a' }), 200);
   assert.equal(presence.lanes.find((entry) => entry.lane === 'kalidot').pending, 0);
   const abort = new AbortController();
+  const cleanupDeadline = performance.now() + 3500;
   const abandoned = api('wait?timeout=5', { lane: 'kalidot', signal: abort.signal });
   const aborted = assert.rejects(abandoned, { name: 'AbortError' });
   await sleep(100);
   await expectStatus(api('wait?timeout=1', { lane: 'kalidot' }), 409);
   abort.abort();
   await aborted;
-  await sleep(100);
-  await expectStatus(api('wait?timeout=1', { lane: 'kalidot' }), 200);
+  for (;;) {
+    const remaining = Math.ceil(cleanupDeadline - performance.now());
+    assert.ok(remaining > 0, 'replacement wait must open before the abandoned wait expires');
+    const replacement = await api('wait?timeout=1', { lane: 'kalidot', signal: AbortSignal.timeout(remaining) });
+    if (replacement.status === 200) break;
+    assert.equal(replacement.status, 409);
+    await sleep(50);
+  }
   pass('wait wake latency, duplicate exclusion, silent FYI and disconnect cleanup');
 
   const cliSend = await cli('kalidot', 'send', '--to', 'main-a', '--topic', 'fixes', '--subject', 'CLI smoke', '--body', 'hello');
@@ -266,14 +280,19 @@ try {
   assert.match(cliPoll, /\[task\] CLI smoke/);
   assert.match(cliPoll, /topic=fixes  orient\/read-only/);
   assert.ok(cliPoll.includes(`fleet-remote.mjs ack --id ${cliId}`));
-  const cliWait = await cli('main-a', 'wait', '--timeout', '3');
+  const cliWait = await cli('main-a', 'wait', '--timeout', '0');
   assert.match(cliWait.stdout, /^FLEET-REMOTE: listening on main-a via /);
   assert.match(cliWait.stdout, /FLEET-REMOTE WAKE — lane main-a/);
   assert.ok(cliWait.stdout.includes(cliId));
   assert.match((await cli('kalidot', 'wait', '--timeout', '0.5')).stdout, /quiet on kalidot/);
+  for (const value of ['', '   ']) {
+    await assert.rejects(cli('main-a', 'wait', '--timeout', value), {
+      code: 2, stderr: /^fleet-remote: --timeout must be a non-negative number\s*$/,
+    });
+  }
   await assert.rejects(cli(undefined, 'wait'), { code: 1, stderr: /fleet-remote: 401 unauthorized/ });
-  await assert.rejects(cli('kalidot', 'read', '--id', id), { code: 2, stderr: /fleet-remote: 404 not found/ });
-  pass('client send, human and JSON poll, WAKE, finite wait and HTTP exit codes');
+  await assert.rejects(cli('mo', 'read', '--id', cliId), { code: 2, stderr: /fleet-remote: 404 not found/ });
+  pass('client send, human and JSON poll, WAKE, timeout validation and HTTP exit codes');
 
   const sharedFile = join(temp, 'shared profiles.json');
   const shared = { note: 'synthetic test keys', url: base, keys: { mo: keys.mo, 'main-a': keys['main-a'] } };
@@ -285,7 +304,7 @@ try {
   }
   assert.equal((await runCli({ ...fileConfig, FLEET_REMOTE_PROFILE: 'mo' }, 'whoami', '--config', sharedFile)).stdout.trim(), 'mo');
   const followUp = `--config '${sharedFile}' --profile main-a`;
-  const sharedWait = await runCli(fileConfig, 'wait', '--timeout', '3', '--config', sharedFile, '--profile', 'main-a');
+  const sharedWait = await runCli(fileConfig, 'wait', '--config', sharedFile, '--profile', 'main-a');
   assert.ok(sharedWait.stdout.includes(`fleet-remote.mjs read --id ${cliId} ${followUp}`));
   assert.ok(sharedWait.stdout.includes(`fleet-remote.mjs wait ${followUp}`));
   await assert.rejects(runCli(fileConfig, 'whoami', '--config', sharedFile, '--profile', 'missing'), (error) => {
@@ -304,20 +323,35 @@ try {
   });
   pass('client network errors include a cause code');
 
+  const fixture = (at, n, type = 'task') => ({ op: 'msg', msg: {
+    ...message, type, ts: new Date(at).toISOString(),
+    id: `${String(at).padStart(15, '0')}-${n.toString(16).padStart(8, '0')}`,
+  } });
   await stop();
-  const day = new Date().toISOString().slice(0, 10);
+  const replayTime = Date.now();
+  const day = new Date(replayTime).toISOString().slice(0, 10);
   const dayFile = join(dataDir, `bus-${day}.jsonl`);
-  await appendFile(dayFile, '{"op":');
-  await start(env);
-  assert.equal((await poll('main-a'))[0].id, cliId);
-  assert.ok(!(await poll('main-a')).some((entry) => entry.id === id));
-  assert.equal((await expectStatus(api(`read?id=${id}`, { lane: 'mo' }), 200)).data.message.id, id);
+  const validBatch = [fixture(replayTime, 0), fixture(replayTime, 1)];
+  const invalidMessage = fixture(replayTime, 2);
+  const duplicateMessage = fixture(replayTime, 3);
+  const nestedMessage = fixture(replayTime, 4);
+  const batches = [validBatch, [invalidMessage, { op: 'done', id: 'invalid' }],
+    [duplicateMessage, duplicateMessage], [nestedMessage, { op: 'batch', events: validBatch }]];
+  await appendFile(dayFile, batches.map((events) => JSON.stringify({ op: 'batch', events }) + '\n').join('') + '{"op":');
+  // The original receipt, FYI, CLI task and two valid fixture messages are still pending.
+  assert.equal(await start(env), 5);
+  const replayed = (await poll('main-a')).map((entry) => entry.id);
+  assert.deepEqual(new Set(replayed), new Set([cliId, ...validBatch.map(({ msg }) => msg.id)]));
+  await expectStatus(api(`read?id=${id}`, { lane: 'mo' }), 404);
+  for (const { msg } of [invalidMessage, duplicateMessage, nestedMessage]) {
+    await expectStatus(api(`read?id=${msg.id}`, { lane: 'main-a' }), 404);
+  }
+  pass('restart holds only pending records, accepts valid batches and discards invalid batches whole');
   const { data: { ids: broadcast } } = await expectStatus(send('mo', { to: 'all', type: 'fyi' }), 200);
   assert.equal(broadcast.length, 2);
   assert.ok((await poll('main-a')).some((entry) => entry.id === broadcast[0]));
   assert.ok((await poll('kalidot')).some((entry) => entry.id === broadcast[1]));
   assert.ok(!(await poll('mo')).some((entry) => broadcast.includes(entry.id)));
-  pass('restart replays pending and done, recovers torn tail and broadcasts to peers');
 
   await stop();
   const old = { ...message, id: '000946684800000-01020304', ts: '2000-01-01T00:00:00.000Z' };
@@ -327,7 +361,7 @@ try {
   assert.ok(!(await readdir(dataDir)).some((file) => file.includes('2000-01-01')));
   await expectStatus(api(`read?id=${old.id}`, { lane: 'main-a' }), 404);
   assert.ok((await poll('main-a')).some((entry) => entry.id === broadcast[0]));
-  pass('startup retention deletes old bus and audit data, preserves recent events');
+  pass('restart recovers torn tail, replays broadcasts and removes data past retention');
 
   const audits = await readAudit(dataDir);
   assert.ok(audits.length > 0);
@@ -347,12 +381,9 @@ try {
 
   const current = await poll('main-a');
   const peerCount = (await poll('kalidot')).length;
+  const senderCount = (await poll('mo')).length;
   await stop();
   const time = Date.now();
-  const fixture = (at, n, type = 'task') => ({ op: 'msg', msg: {
-    ...message, type, ts: new Date(at).toISOString(),
-    id: `${String(at).padStart(15, '0')}-${n.toString(16).padStart(8, '0')}`,
-  } });
   const full = Array.from({ length: 500 - current.length }, (_, index) => fixture(time, index));
   await appendFile(join(dataDir, `bus-${new Date(time).toISOString().slice(0, 10)}.jsonl`),
     full.map((record) => JSON.stringify(record) + '\n').join(''));
@@ -360,11 +391,11 @@ try {
   const expired = ['fyi', 'note', 'report', 'ack'].map((type, index) => fixture(expiredAt, index, type));
   await appendFile(join(dataDir, `bus-${new Date(expiredAt).toISOString().slice(0, 10)}.jsonl`),
     expired.map((record) => JSON.stringify(record) + '\n').join(''));
-  await start({ ...env, FLEET_BUS_REQ_PER_MIN: '3' });
+  assert.equal(await start({ ...env, FLEET_BUS_REQ_PER_MIN: '3' }), 500 + peerCount + senderCount);
   const inbox = await poll('main-a');
   assert.equal(inbox.length, 500);
   assert.ok(inbox.every((entry) => !expired.some(({ msg }) => msg.id === entry.id)));
-  await expectStatus(api(`read?id=${expired[0].msg.id}`, { lane: 'main-a' }), 200);
+  await expectStatus(api(`read?id=${expired[0].msg.id}`, { lane: 'main-a' }), 404);
   await expectStatus(send('mo', { to: 'all' }), 507);
   assert.equal((await poll('kalidot')).length, peerCount);
   await expectStatus(api('whoami', { lane: 'mo' }), 200);

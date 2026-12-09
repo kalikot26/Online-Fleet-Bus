@@ -134,8 +134,11 @@ function printPoll(lane, messages, suffix) {
 }
 
 async function wait({ base, host, suffix }, options) {
-  const duration = Number(options.timeout ?? 0);
-  if (!Number.isFinite(duration) || duration < 0) throw new Error('fleet-remote: --timeout must be a non-negative number');
+  const timeout = (options.timeout ?? '0').trim();
+  const duration = Number(timeout);
+  if (!timeout || !Number.isFinite(duration) || duration < 0) {
+    throw new Error('fleet-remote: --timeout must be a non-negative number');
+  }
   const deadline = duration === 0 ? Infinity : performance.now() + duration * 1000;
   const remaining = () => deadline - performance.now();
   let lane;
