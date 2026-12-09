@@ -1,0 +1,56 @@
+[Unit]
+Description=Caner Fleet Bus (agent coordination JSON API, loopback only)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=fleet-bus
+StateDirectoryMode=0700
+LoadCredential=keys.json:/etc/fleet-bus/keys.json
+Environment=FLEET_BUS_PORT=14630
+Environment=FLEET_BUS_RETENTION_DAYS=30
+WorkingDirectory=/opt/fleet-bus
+ExecStart=/opt/node-v22.22.3/bin/node --max-old-space-size=64 /opt/fleet-bus/server.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+LimitCORE=0
+TasksMax=32
+MemoryMax=128M
+CPUQuota=25%
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
