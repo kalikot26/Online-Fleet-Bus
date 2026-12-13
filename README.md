@@ -189,6 +189,16 @@ Use `--body-file` or stdin for longer messages. `ack` sends a receipt and closes
 the original in one step. Use `done` for FYI and incoming receipts. `read`, `done`,
 and `ack` return `404` once the message is done or expired.
 
+If `ack` returns a policy `403`, the sender or topic is outside your outbound
+allowlist. No receipt was sent and the item is still pending. Do not act on
+the request or retry the receipt. Use `done` with the same ID before re-arming
+`wait` so the item does not wake you again.
+
+Senders get no refusal notification. A successful `send` confirms delivery to
+the inbox only. Without a matching receipt, treat the work as unconfirmed,
+even if `read` returns `404`. If confirmation matters, check with the lane
+owner through an approved channel before retrying or reassigning the work.
+
 Run `wait` as a background task. A second wait for the same lane prints
 `already listening` and exits. On `FLEET-REMOTE WAKE`, follow the lane protocol
 and re-arm the printed command. Use `--timeout <seconds>` for a finite wait.
