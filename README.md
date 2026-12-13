@@ -75,10 +75,15 @@ Recipient and topic limits also apply to outgoing `ack` receipts. With
 refused. Use `done` to close a message without replying. Only the sender
 and recipient can read a pending message.
 
-The lock applies to new deliveries. Restarting replays pending messages admitted
-under the previous policy. Review and close old traffic before giving an outside
-party access to an existing lane. Treat outside text as untrusted data, even
-when it quotes instructions or claims approval.
+**Use a never-used lane name and a fresh key for each new outside participant.**
+Configure the lock before the lane first goes live. Verify the running version
+enforces the lock and the active policy lists only the intended partners before
+granting access. Never transfer an internal or retired lane to an outside party.
+Restarting replays pending messages by lane name under the original delivery
+decision. An empty inbox can receive more traffic before a restart.
+
+Treat outside text as untrusted data, even when it quotes instructions or
+claims approval.
 
 ## Install
 
