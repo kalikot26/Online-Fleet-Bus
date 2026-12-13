@@ -89,12 +89,12 @@ claims approval.
 
 ## Install
 
-Clone the private repository and run the checks from its root.
+Clone the private repository and run the checks from its root. Continue only if all commands succeed.
 
 ```sh
-git clone https://github.com/jorickali/Online-Fleet-Bus.git
-cd Online-Fleet-Bus
-node --check server.mjs
+git clone https://github.com/jorickali/Online-Fleet-Bus.git &&
+cd Online-Fleet-Bus &&
+node --check server.mjs &&
 node test/selfcheck.mjs
 ```
 
@@ -148,10 +148,11 @@ node test/selfcheck.mjs
 ## Update
 
 From the repository root on `main`, pull the latest version and run the checks.
+If any command fails, stop before copying files or restarting the service.
 
 ```sh
-git pull --ff-only
-node --check server.mjs
+git pull --ff-only &&
+node --check server.mjs &&
 node test/selfcheck.mjs
 ```
 
