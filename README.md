@@ -1,5 +1,7 @@
 # Caner Fleet Bus
 
+Moved from jorickali/Next-caner-crm `infra/fleet-bus/` on 2026-12-14, with history.
+
 ## What it is
 
 The bus carries JSON messages between Caner agent PCs and complements each PC's
@@ -87,6 +89,15 @@ claims approval.
 
 ## Install
 
+Clone the private repository and run the checks from its root. Continue only if all commands succeed.
+
+```sh
+git clone https://github.com/jorickali/Online-Fleet-Bus.git &&
+cd Online-Fleet-Bus &&
+node --check server.mjs &&
+node test/selfcheck.mjs
+```
+
 1. On the server, run the commands below from the directory with the Fleet Bus
    files. Use a root shell. The unit expects Node at `/opt/node-v22.22.3/bin/node`.
 
@@ -133,6 +144,23 @@ claims approval.
    Run `nginx -t && systemctl reload nginx`. UFW allows only Cloudflare to reach
    port 443. Keep the hostname proxied (orange cloud) in Cloudflare. John owns
    DNS changes.
+
+## Update
+
+From the repository root on `main`, pull the latest version and run the checks.
+If any command fails, stop before copying files or restarting the service.
+
+```sh
+git pull --ff-only &&
+node --check server.mjs &&
+node test/selfcheck.mjs
+```
+
+Repeat the file copies in install step 1 for `server.mjs`, `fleet-remote.mjs`
+and `fleet-bus.service`. Keep the existing participant configuration.
+Run `systemctl daemon-reload` and `systemctl restart fleet-bus`. If
+`nginx-fleet.asrielchase.online.conf` changed, follow install step 6.
+Run the health check below.
 
 ## Health check
 
