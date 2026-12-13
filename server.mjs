@@ -79,7 +79,7 @@ function loadParticipants(file) {
         !matches(/^[a-f0-9]{64}$/, entry.sha256) || participants.has(entry.lane) || hashes.has(entry.sha256)) {
       throw new Error('invalid or duplicate participant in keys file');
     }
-    const { sendTo, topics, canAuthorize = true, seeOnly = false } = entry;
+    const { seeOnly = false, sendTo = seeOnly ? [] : undefined, topics, canAuthorize = true } = entry;
     if ((sendTo !== undefined && (!Array.isArray(sendTo) || !sendTo.every((lane) => matches(LANE, lane)))) ||
         (topics !== undefined && (!Array.isArray(topics) || !topics.every((topic) => TOPICS.has(topic)))) ||
         typeof canAuthorize !== 'boolean' || typeof seeOnly !== 'boolean') {
@@ -108,6 +108,13 @@ function guardOutbound(participant, { to, topic, authorized }, audit) {
   if (participant.sendTo && (to === 'all' || !participant.sendTo.has(to))) deny('recipient');
   if (participant.topics && !participant.topics.has(topic)) deny('topic');
   if (!participant.canAuthorize && authorized === true) deny('authorized');
+}
+
+function guardInbound(recipient, from, audit) {
+  if (recipient?.seeOnly && !recipient.sendTo.has(from)) {
+    audit.reason = 'recipient-not-reachable';
+    throw new HttpError(403, 'recipient not reachable from this lane');
+  }
 }
 
 function prune(window, now) {
@@ -478,7 +485,10 @@ async function serve() {
         }
         const original = entry.msg;
         // A non-FYI ack sends caller-controlled text back to the original sender.
-        if (original.type !== 'fyi') guardOutbound(participant, { to: original.from, topic: original.topic }, audit);
+        if (original.type !== 'fyi') {
+          guardOutbound(participant, { to: original.from, topic: original.topic }, audit);
+          guardInbound(participants.get(original.from), lane, audit);
+        }
         const ack = {
           type: 'ack', topic: original.topic, subject: `ack: ${original.subject}`.slice(0, 200),
           body: body.body === undefined ? `Received and processing (${original.type}) from ${original.from}.` : body.body,
@@ -508,7 +518,11 @@ async function serve() {
       const { to, type = 'task', topic, subject, authorized = false, refs = {}, reply_to, body: messageBody } = body;
       // Check before recipient lookup so hidden and nonexistent lanes look alike.
       guardOutbound(participant, body, audit);
-      if (to !== 'all' && !participants.has(to)) return fail(400, 'unknown recipient');
+      if (to !== 'all') {
+        const recipient = participants.get(to);
+        if (!recipient) return fail(400, 'unknown recipient');
+        guardInbound(recipient, lane, audit);
+      }
       if (!textValid({ type, topic, subject, body: messageBody, authorized })) return fail(400, 'invalid message fields');
       if (!refsValid(refs)) return fail(400, 'invalid refs');
       if (reply_to !== undefined && !matches(ID, reply_to)) return fail(400, 'invalid reply_to');
@@ -519,7 +533,9 @@ async function serve() {
         reply_to: reply_to ?? null, body: messageBody,
       };
       guardSecrets(payload, audit);
-      const recipients = to === 'all' ? [...participants.keys()].filter((other) => other !== lane) : [to];
+      const recipients = to === 'all'
+        ? [...participants.values()].filter((other) => other.lane !== lane && !other.seeOnly).map((other) => other.lane)
+        : [to];
       const at = Date.now();
       prune(sends, at);
       if (sends.length >= sendLimit) return rateLimited(sends[0] + MINUTE - at);

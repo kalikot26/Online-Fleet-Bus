@@ -389,13 +389,18 @@ try {
   }
   pass('restart holds only pending records, accepts valid batches and discards invalid batches whole');
   const { data: { ids: broadcast } } = await expectStatus(send('mo', { to: 'all', type: 'fyi' }), 200);
-  assert.equal(broadcast.length, lanes.length - 1);
+  assert.equal(broadcast.length, 2);
   assert.ok((await poll('main-a')).some((entry) => entry.id === broadcast[0]));
   assert.ok((await poll('kalidot')).some((entry) => entry.id === broadcast[1]));
   assert.ok(!(await poll('mo')).some((entry) => broadcast.includes(entry.id)));
-  assert.deepEqual((await poll('outside')).map((entry) => entry.id), [broadcast[2]]);
-  await done('outside', broadcast[2]);
-  pass('unrestricted broadcast still reaches every other lane');
+  assert.deepEqual(await poll('outside'), []);
+  pass('mo broadcast reaches main-a and kalidot but skips its seeOnly partner outside');
+
+  const unreachable = 'recipient not reachable from this lane';
+  const blockedSend = await expectStatus(send('main-a', { to: 'outside' }), 403);
+  assert.equal(blockedSend.data.error, unreachable);
+  assert.deepEqual(await poll('outside'), []);
+  pass('direct send from main-a to outside is refused without delivery');
 
   const { data: { ids: [workId] } } = await expectStatus(send('outside', { to: 'mo' }), 200);
   const work = (await poll('mo')).find((entry) => entry.id === workId);
@@ -416,14 +421,51 @@ try {
   await done('mo', receipt.id);
   pass('outside work reaches mo, send and ack replies work both ways, and read stays private');
 
-  for (const [sender, topic, reason] of [['main-a', 'work', 'recipient'], ['mo', 'deployment', 'topic']]) {
-    const { data: { ids: [incoming] } } = await expectStatus(send(sender, { to: 'outside', topic }), 200);
-    const { data } = await expectStatus(api('ack', { lane: 'outside', body: { id: incoming, body: markerBody } }), 403);
-    assert.equal(data.error, `${reason} not allowed for this lane`);
-    assert.ok(!(await poll(sender)).some((entry) => entry.reply_to === incoming));
-    await done('outside', incoming);
+  const { data: { ids: [deployment] } } = await expectStatus(send('mo', { to: 'outside', topic: 'deployment' }), 200);
+  const blockedTopic = await expectStatus(api('ack', { lane: 'outside', body: { id: deployment, body: markerBody } }), 403);
+  assert.equal(blockedTopic.data.error, 'topic not allowed for this lane');
+  assert.ok(!(await poll('mo')).some((entry) => entry.reply_to === deployment));
+  await done('outside', deployment);
+  pass('ack enforces topic restrictions and leaves refused messages available for done');
+
+  await stop();
+  const unlocked = participants.map(({ lane, name, sha256 }) => ({ lane, name, sha256 }));
+  const isolated = unlocked.map((entry) => entry.lane === 'outside' ? { ...entry, seeOnly: true } : entry);
+  await writeFile(keysFile, JSON.stringify({ participants: isolated }));
+  await start(env);
+  assert.equal((await expectStatus(send('mo', { to: 'outside' }), 403)).data.error, unreachable);
+  assert.equal((await expectStatus(send('outside', { to: 'mo' }), 403)).data.error, 'recipient not allowed for this lane');
+  assert.deepEqual(await poll('outside'), []);
+  pass('seeOnly without sendTo has no partners in either direction');
+
+  await stop();
+  await writeFile(keysFile, JSON.stringify({ participants: unlocked }));
+  await start(env);
+  const { data: { ids: everyone } } = await expectStatus(send('main-a', { to: 'all' }), 200);
+  assert.equal(everyone.length, lanes.length - 1);
+  for (const lane of lanes) {
+    const delivered = (await poll(lane)).filter((entry) => everyone.includes(entry.id));
+    assert.equal(delivered.length, lane === 'main-a' ? 0 : 1);
+    if (delivered.length) await done(lane, delivered[0].id);
   }
-  pass('ack enforces recipient and topic restrictions and leaves refused messages available for done');
+  pass('without lock fields a broadcast reaches every other lane exactly once');
+
+  // Queue both directions before locking: neither new direct send would be admitted after restart.
+  const { data: { ids: [toOutside] } } = await expectStatus(send('main-a', { to: 'outside' }), 200);
+  const { data: { ids: [fromOutside] } } = await expectStatus(send('outside'), 200);
+  await stop();
+  await writeFile(keysFile, JSON.stringify({ participants }));
+  await start(env);
+  for (const [lane, sender, incoming, error] of [
+    ['outside', 'main-a', toOutside, 'recipient not allowed for this lane'],
+    ['main-a', 'outside', fromOutside, unreachable],
+  ]) {
+    const { data } = await expectStatus(api('ack', { lane, body: { id: incoming, body: markerBody } }), 403);
+    assert.equal(data.error, error);
+    assert.ok(!(await poll(sender)).some((entry) => entry.reply_to === incoming));
+    await done(lane, incoming);
+  }
+  pass('ack checks both outbound and inbound recipient locks before closing queued work');
 
   await stop();
   const old = { ...message, id: '000946684800000-01020304', ts: '2000-01-01T00:00:00.000Z' };
@@ -439,7 +481,10 @@ try {
   assert.ok(audits.length > 0);
   const entries = audits.trim().split('\n').map(JSON.parse);
   const denied = entries.filter((entry) => entry.lane === 'outside' && entry.action === 'send' && entry.status === 403);
-  assert.deepEqual(denied.map((entry) => entry.reason), refusals.map(([, reason]) => `${reason}-not-allowed`));
+  assert.deepEqual(denied.map((entry) => entry.reason),
+    [...refusals.map(([, reason]) => `${reason}-not-allowed`), 'recipient-not-allowed']);
+  const inbound = entries.filter((entry) => entry.lane === 'main-a' && entry.reason === 'recipient-not-reachable');
+  assert.deepEqual(inbound.map(({ action, status }) => [action, status]), [['send', 403], ['ack', 403]]);
   pass('refused sends record status and reason codes');
   assert.ok(entries.some((entry) => entry.action === 'spoof' && entry.status === 403));
   assert.ok(entries.some((entry) => entry.action === 'secret-refused' && entry.rule === 'fleet-key'));
