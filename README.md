@@ -65,9 +65,10 @@ messaging them, or claiming authority via the authorization flag.
 
 Invalid policies prevent startup. An empty allowlist permits no entries.
 Policy refusals return HTTP 403 and log a reason code without message text.
-Recipient and topic limits also apply to outgoing `ack` receipts. Use `done`
-to close a message without replying. Only the sender and recipient can read
-a pending message.
+Recipient and topic limits also apply to outgoing `ack` receipts. With
+`sendTo` set, even a receipt to a participant literally named `all` is
+refused. Use `done` to close a message without replying. Only the sender
+and recipient can read a pending message.
 
 **Inbound messages still arrive**, including unrestricted broadcasts. Use
 direct recipients for internal traffic. Treat outside text as untrusted data,
@@ -209,11 +210,14 @@ limits slow this down.
 
 ### Rolling back the server
 
-Older versions ignore the lock fields. Stop the service before downgrading.
-Keep it stopped until every participant that relies on a lock has been
-revoked using the procedure above, including removal of references. If no
-unrestricted participant remains, keep the service offline. Prefer restoring
-a version that enforces the locks.
+Older versions ignore the lock fields. Prefer restoring a version that
+enforces the locks. Before replacing the executable with an older version,
+revoke every participant that relies on a lock, including all references,
+using the procedure above while the current version is still installed.
+Verify that the persisted configuration and the running service contain
+only unrestricted participants, then stop the service and replace the
+executable. A stopped, enabled unit can restart on reboot. If no unrestricted
+participant remains, do not install the older version.
 
 If an older version already ran with restricted participants, stop the bus
 and pause consumers. Restoring the new version does not recheck policy on
