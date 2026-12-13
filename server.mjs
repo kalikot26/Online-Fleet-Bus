@@ -79,13 +79,35 @@ function loadParticipants(file) {
         !matches(/^[a-f0-9]{64}$/, entry.sha256) || participants.has(entry.lane) || hashes.has(entry.sha256)) {
       throw new Error('invalid or duplicate participant in keys file');
     }
+    const { sendTo, topics, canAuthorize = true, seeOnly = false } = entry;
+    if ((sendTo !== undefined && (!Array.isArray(sendTo) || !sendTo.every((lane) => matches(LANE, lane)))) ||
+        (topics !== undefined && (!Array.isArray(topics) || !topics.every((topic) => TOPICS.has(topic)))) ||
+        typeof canAuthorize !== 'boolean' || typeof seeOnly !== 'boolean') {
+      throw new Error('invalid participant policy in keys file');
+    }
     hashes.add(entry.sha256);
     participants.set(entry.lane, {
       lane: entry.lane, name: entry.name, hash: Buffer.from(entry.sha256, 'hex'),
+      sendTo: sendTo && new Set(sendTo), topics: topics && new Set(topics), canAuthorize, seeOnly,
       lastSeen: null, requests: [], sends: [],
     });
   }
+  for (const { lane, sendTo } of participants.values()) {
+    for (const recipient of sendTo ?? []) {
+      if (recipient === lane || !participants.has(recipient)) throw new Error('invalid participant recipient in keys file');
+    }
+  }
   return participants;
+}
+
+function guardOutbound(participant, { to, topic, authorized }, audit) {
+  const deny = (field) => {
+    audit.reason = `${field}-not-allowed`;
+    throw new HttpError(403, `${field} not allowed for this lane`);
+  };
+  if (participant.sendTo && (to === 'all' || !participant.sendTo.has(to))) deny('recipient');
+  if (participant.topics && !participant.topics.has(topic)) deny('topic');
+  if (!participant.canAuthorize && authorized === true) deny('authorized');
 }
 
 function prune(window, now) {
@@ -403,10 +425,11 @@ async function serve() {
       const params = new URLSearchParams(query);
       const writeTime = iso();
 
-      if (action === 'whoami') return ok({ lane, name, lanes: [...participants.keys()] });
       if (action === 'poll') return ok({ lane, messages: pending(lane) });
-      if (action === 'lanes') {
-        return ok({ lanes: [...participants.values()].map((item) => ({
+      if (action === 'whoami' || action === 'lanes') {
+        const visible = participant.seeOnly ? [lane, ...(participant.sendTo ?? [])] : [...participants.keys()];
+        if (action === 'whoami') return ok({ lane, name, lanes: visible });
+        return ok({ lanes: visible.map((id) => participants.get(id)).map((item) => ({
           lane: item.lane, name: item.name,
           online: waiters.has(item.lane) || (item.lastSeen !== null && now - item.lastSeen < 90_000),
           last_seen: item.lastSeen === null ? null : iso(item.lastSeen),
@@ -454,6 +477,8 @@ async function serve() {
           return ok();
         }
         const original = entry.msg;
+        // A non-FYI ack sends caller-controlled text back to the original sender.
+        if (original.type !== 'fyi') guardOutbound(participant, { to: original.from, topic: original.topic }, audit);
         const ack = {
           type: 'ack', topic: original.topic, subject: `ack: ${original.subject}`.slice(0, 200),
           body: body.body === undefined ? `Received and processing (${original.type}) from ${original.from}.` : body.body,
@@ -481,6 +506,8 @@ async function serve() {
         return fail(403, "from does not match your key's lane");
       }
       const { to, type = 'task', topic, subject, authorized = false, refs = {}, reply_to, body: messageBody } = body;
+      // Check before recipient lookup so hidden and nonexistent lanes look alike.
+      guardOutbound(participant, body, audit);
       if (to !== 'all' && !participants.has(to)) return fail(400, 'unknown recipient');
       if (!textValid({ type, topic, subject, body: messageBody, authorized })) return fail(400, 'invalid message fields');
       if (!refsValid(refs)) return fail(400, 'invalid refs');

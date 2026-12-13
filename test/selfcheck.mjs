@@ -12,11 +12,13 @@ const exec = promisify(execFile);
 const testDir = dirname(fileURLToPath(import.meta.url));
 const server = join(testDir, '..', 'server.mjs');
 const client = join(testDir, '..', 'fleet-remote.mjs');
-const lanes = ['mo', 'main-a', 'kalidot'];
+const lanes = ['mo', 'main-a', 'kalidot', 'outside'];
 const keys = Object.fromEntries(lanes.map((lane) => [lane, `fbk_${randomBytes(32).toString('base64url')}`]));
 const participants = lanes.map((lane) => ({
   lane, name: lane.toUpperCase(), sha256: createHash('sha256').update(keys[lane]).digest('hex'),
 }));
+const outside = participants.find(({ lane }) => lane === 'outside');
+Object.assign(outside, { sendTo: ['mo'], topics: ['work', 'fixes'], canAuthorize: false, seeOnly: true });
 const markerSubject = 'Private self-check subject marker';
 const markerBody = 'Private self-check body marker';
 const sendBody = { to: 'main-a', topic: 'work', subject: markerSubject, body: markerBody };
@@ -113,7 +115,6 @@ try {
   const dataDir = join(temp, 'data');
   const keysFile = join(temp, 'keys.json');
   await mkdir(dataDir);
-  await writeFile(keysFile, JSON.stringify({ participants }), { mode: 0o600 });
   const port = await freePort();
   base = `http://127.0.0.1:${port}/fleet-bus`;
   const env = {
@@ -121,6 +122,24 @@ try {
     FLEET_BUS_PORT: String(port), FLEET_BUS_DATA: dataDir, FLEET_BUS_KEYS_FILE: keysFile,
     FLEET_BUS_SEND_PER_MIN: '5', FLEET_BUS_REQ_PER_MIN: '1000', FLEET_BUS_RETENTION_DAYS: '30',
   };
+  for (const [description, invalid] of [
+    ['unknown topic', { topics: ['work', 'unknown'] }],
+    ['unknown recipient', { sendTo: ['missing'] }],
+    ['self recipient', { sendTo: ['outside'] }],
+    ['string canAuthorize', { canAuthorize: 'false' }],
+    ['string seeOnly', { seeOnly: 'true' }],
+    ['non-array topics', { topics: null }],
+    ['non-array sendTo', { sendTo: 'mo' }],
+    ['invalid lane name', { sendTo: ['Bad Lane'] }],
+  ]) {
+    const invalidParticipants = participants.map((entry) => entry === outside ? { ...entry, ...invalid } : entry);
+    await writeFile(keysFile, JSON.stringify({ participants: invalidParticipants }), { mode: 0o600 });
+    await assert.rejects(exec(process.execPath, [server], { env, timeout: 8000 }), {
+      code: 1, stderr: /^fleet-bus: invalid participant (policy|recipient) in keys file\s*$/,
+    });
+    pass(`startup rejects ${description}`);
+  }
+  await writeFile(keysFile, JSON.stringify({ participants }), { mode: 0o600 });
   await start(env);
 
   assert.deepEqual((await expectStatus(request('/health'), 200)).data, { ok: true });
@@ -151,9 +170,29 @@ try {
 
   for (const { lane, name } of participants) {
     const { data } = await expectStatus(api('whoami', { lane }), 200);
-    assert.deepEqual(data, { ok: true, lane, name, lanes });
+    assert.deepEqual(data, { ok: true, lane, name, lanes: lane === 'outside' ? ['outside', 'mo'] : lanes });
   }
-  pass('whoami and lane identities');
+  pass('whoami shows outside only itself and mo, unrestricted identities see all lanes');
+  const visible = (await expectStatus(api('lanes', { lane: 'outside' }), 200)).data.lanes;
+  assert.deepEqual(visible.map((item) => item.lane), ['outside', 'mo']);
+  for (const item of visible) {
+    assert.deepEqual(Object.keys(item).sort(), ['lane', 'last_seen', 'name', 'online', 'pending']);
+  }
+  pass('restricted lanes list retains presence fields only for visible peers and self');
+
+  const refusals = [
+    [{ to: 'main-a' }, 'recipient'],
+    [{ to: 'all' }, 'recipient'],
+    [{ to: 'unknown' }, 'recipient'],
+    [{ topic: 'deployment' }, 'topic'],
+    [{ authorized: true }, 'authorized'],
+  ];
+  for (const [fields, reason] of refusals) {
+    const { data } = await expectStatus(send('outside', { to: 'mo', ...fields }), 403);
+    assert.equal(data.error, `${reason} not allowed for this lane`);
+  }
+  for (const lane of lanes) assert.deepEqual(await poll(lane), []);
+  pass('restricted sends reject hidden and unknown lanes, broadcast, deployment and authorization without delivery');
 
   const { data: { ids: [id] } } = await expectStatus(send('mo'), 200);
   assert.match(id, /^\d{15}-[a-f0-9]{8}$/);
@@ -168,6 +207,7 @@ try {
     assert.deepEqual(data.message, message);
   }
   await expectStatus(api(`read?id=${id}`, { lane: 'kalidot' }), 404);
+  await expectStatus(api(`read?id=${id}`, { lane: 'outside' }), 404);
   await expectStatus(api('done', { lane: 'mo', body: { id } }), 404);
   await expectStatus(api('ack', { lane: 'main-a', body: { id } }), 200);
   await expectStatus(api('ack', { lane: 'main-a', body: { id } }), 404);
@@ -349,10 +389,41 @@ try {
   }
   pass('restart holds only pending records, accepts valid batches and discards invalid batches whole');
   const { data: { ids: broadcast } } = await expectStatus(send('mo', { to: 'all', type: 'fyi' }), 200);
-  assert.equal(broadcast.length, 2);
+  assert.equal(broadcast.length, lanes.length - 1);
   assert.ok((await poll('main-a')).some((entry) => entry.id === broadcast[0]));
   assert.ok((await poll('kalidot')).some((entry) => entry.id === broadcast[1]));
   assert.ok(!(await poll('mo')).some((entry) => broadcast.includes(entry.id)));
+  assert.deepEqual((await poll('outside')).map((entry) => entry.id), [broadcast[2]]);
+  await done('outside', broadcast[2]);
+  pass('unrestricted broadcast still reaches every other lane');
+
+  const { data: { ids: [workId] } } = await expectStatus(send('outside', { to: 'mo' }), 200);
+  const work = (await poll('mo')).find((entry) => entry.id === workId);
+  assert.equal(work.from, 'outside');
+  assert.equal(work.topic, 'work');
+  assert.deepEqual((await expectStatus(api(`read?id=${workId}`, { lane: 'outside' }), 200)).data.message, work);
+  await expectStatus(api('ack', { lane: 'mo', body: { id: workId } }), 200);
+  const { data: { ids: [replyId] } } = await expectStatus(send('mo', { to: 'outside', topic: 'fixes', reply_to: workId }), 200);
+  const replies = await poll('outside');
+  assert.deepEqual(replies.map(({ type, from, reply_to }) => [type, from, reply_to]),
+    [['ack', 'mo', workId], ['task', 'mo', workId]]);
+  await done('outside', replies[0].id);
+  assert.deepEqual((await expectStatus(api(`read?id=${replyId}`, { lane: 'outside' }), 200)).data.message, replies[1]);
+  await expectStatus(api('ack', { lane: 'outside', body: { id: replyId } }), 200);
+  const receipt = (await poll('mo')).find((entry) => entry.reply_to === replyId);
+  assert.equal(receipt.type, 'ack');
+  assert.equal(receipt.from, 'outside');
+  await done('mo', receipt.id);
+  pass('outside work reaches mo, send and ack replies work both ways, and read stays private');
+
+  for (const [sender, topic, reason] of [['main-a', 'work', 'recipient'], ['mo', 'deployment', 'topic']]) {
+    const { data: { ids: [incoming] } } = await expectStatus(send(sender, { to: 'outside', topic }), 200);
+    const { data } = await expectStatus(api('ack', { lane: 'outside', body: { id: incoming, body: markerBody } }), 403);
+    assert.equal(data.error, `${reason} not allowed for this lane`);
+    assert.ok(!(await poll(sender)).some((entry) => entry.reply_to === incoming));
+    await done('outside', incoming);
+  }
+  pass('ack enforces recipient and topic restrictions and leaves refused messages available for done');
 
   await stop();
   const old = { ...message, id: '000946684800000-01020304', ts: '2000-01-01T00:00:00.000Z' };
@@ -367,6 +438,9 @@ try {
   const audits = await readAudit(dataDir);
   assert.ok(audits.length > 0);
   const entries = audits.trim().split('\n').map(JSON.parse);
+  const denied = entries.filter((entry) => entry.lane === 'outside' && entry.action === 'send' && entry.status === 403);
+  assert.deepEqual(denied.map((entry) => entry.reason), refusals.map(([, reason]) => `${reason}-not-allowed`));
+  pass('refused sends record status and reason codes');
   assert.ok(entries.some((entry) => entry.action === 'spoof' && entry.status === 403));
   assert.ok(entries.some((entry) => entry.action === 'secret-refused' && entry.rule === 'fleet-key'));
   assert.equal(entries.filter((entry) => entry.action === 'wait' && entry.status === 200).length, 3);
