@@ -141,8 +141,13 @@ Expected response is `{"ok":true}`. Use the client `whoami` to verify a lane key
 2. Feed the key to `node server.mjs hash` through private stdin. Keep the key out
    of arguments, history, and logs. Save the digest in `/etc/fleet-bus/keys.json`
    and update the lane's private client config.
-3. Run `systemctl restart fleet-bus` and verify with `whoami`. To revoke a key,
-   delete its participant entry and restart. Keep at least one participant.
+3. Run `systemctl restart fleet-bus` and verify with `whoami`.
+
+To revoke a lane, remove its participant entry and every reference to that
+lane in other participants' `sendTo` arrays in the same edit. Keep at least
+one participant. If the last recipient is removed, keep `"sendTo":[]`.
+Omitting the field restores unrestricted sending. Restart only after all
+references are updated, then verify a remaining lane with `whoami`.
 
 ## Client usage
 
@@ -201,6 +206,23 @@ One lane can fill another lane's inbox up to the 500-pending cap. Per-key rate
 limits slow this down.
 
 ## Undo
+
+### Rolling back the server
+
+Older versions ignore the lock fields. Stop the service before downgrading.
+Keep it stopped until every participant that relies on a lock has been
+revoked using the procedure above, including removal of references. If no
+unrestricted participant remains, keep the service offline. Prefer restoring
+a version that enforces the locks.
+
+If an older version already ran with restricted participants, stop the bus
+and pause consumers. Restoring the new version does not recheck policy on
+replay. Review messages admitted during that interval, including any already
+acted on, with the owner. Treat their authorization flags as untrusted.
+Keep consumers paused until affected pending messages are isolated or
+closed without acting on them and the restored policies are verified.
+
+### Uninstalling
 
 1. Run `systemctl disable --now fleet-bus`. Remove
    `/etc/systemd/system/fleet-bus.service` and run `systemctl daemon-reload`.
