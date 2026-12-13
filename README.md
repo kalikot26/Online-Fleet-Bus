@@ -66,6 +66,9 @@ Even `omnibuzz-mo` must address it directly. The outside lane cannot discover
 other lanes through the directory or set the authorization flag.
 
 Invalid policies prevent startup. An empty allowlist permits no entries.
+Because `all` always means broadcast, startup rejects a `seeOnly` lane named
+`all` or one that lists `all` as a partner. Existing unrestricted lanes named
+`all` can still start.
 Policy refusals return HTTP 403 and log a reason code without message text.
 Recipient and topic limits also apply to outgoing `ack` receipts. With
 `sendTo` set, even a receipt to a participant literally named `all` is

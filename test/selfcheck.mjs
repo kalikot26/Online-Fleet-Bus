@@ -128,6 +128,7 @@ try {
     ['self recipient', { sendTo: ['outside'] }],
     ['string canAuthorize', { canAuthorize: 'false' }],
     ['string seeOnly', { seeOnly: 'true' }],
+    ['seeOnly lane named all', { lane: 'all' }],
     ['non-array topics', { topics: null }],
     ['non-array sendTo', { sendTo: 'mo' }],
     ['invalid lane name', { sendTo: ['Bad Lane'] }],
@@ -139,6 +140,17 @@ try {
     });
     pass(`startup rejects ${description}`);
   }
+  // A legacy lane named "all" can still start, but cannot be addressed as a direct partner.
+  const legacy = participants.map((entry) => entry.lane === 'kalidot' ? { ...entry, lane: 'all' } : entry);
+  await writeFile(keysFile, JSON.stringify({ participants: legacy }));
+  await start(env);
+  await stop();
+  const reservedPeer = legacy.map((entry) => entry === outside ? { ...entry, sendTo: ['all'] } : entry);
+  await writeFile(keysFile, JSON.stringify({ participants: reservedPeer }));
+  await assert.rejects(exec(process.execPath, [server], { env, timeout: 8000 }), {
+    code: 1, stderr: /^fleet-bus: invalid participant policy in keys file\s*$/,
+  });
+  pass('legacy lane named all can start but cannot be a seeOnly partner');
   await writeFile(keysFile, JSON.stringify({ participants }), { mode: 0o600 });
   await start(env);
 

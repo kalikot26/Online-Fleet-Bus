@@ -82,7 +82,8 @@ function loadParticipants(file) {
     const { seeOnly = false, sendTo = seeOnly ? [] : undefined, topics, canAuthorize = true } = entry;
     if ((sendTo !== undefined && (!Array.isArray(sendTo) || !sendTo.every((lane) => matches(LANE, lane)))) ||
         (topics !== undefined && (!Array.isArray(topics) || !topics.every((topic) => TOPICS.has(topic)))) ||
-        typeof canAuthorize !== 'boolean' || typeof seeOnly !== 'boolean') {
+        typeof canAuthorize !== 'boolean' || typeof seeOnly !== 'boolean' ||
+        (seeOnly && (entry.lane === 'all' || sendTo.includes('all')))) {
       throw new Error('invalid participant policy in keys file');
     }
     hashes.add(entry.sha256);
