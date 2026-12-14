@@ -34,6 +34,7 @@ const stored = new Map([
   [fyiId, { id: fyiId, from: 'cybernest', to: 'joric-duet', type: 'fyi' }],
 ]);
 const whoamiGate = { promise: null, waiting: false };
+const readGate = { promise: null, waiting: false };
 const webhookSecret = `whsec_${randomBytes(32).toString('base64')}`;
 const stateDir = await mkdtemp(join(tmpdir(), 'fleet-mcp-test-'));
 const seen = [];
@@ -64,6 +65,10 @@ const bus = http.createServer(async (req, res) => {
   if (action === 'whoami' && whoamiGate.promise) {
     whoamiGate.waiting = true;
     await whoamiGate.promise;
+  }
+  if (action === 'read' && readGate.promise) {
+    readGate.waiting = true;
+    await readGate.promise;
   }
   const lane = lanes.get(createHash('sha256').update(bearer).digest('hex'));
   seen.push({ path, query, method: req.method, lane, payload, ip: req.headers['x-real-ip'] });
@@ -489,6 +494,31 @@ try {
   assert.equal(seen.at(-1).path, '/fleet-bus/v1/ack');
   assert.deepEqual(toolData(await rpcResult(tool(token, 'ack', { id: missingId }))), { status: 404, error: 'not found' });
   assert.equal(seen.at(-1).path, '/fleet-bus/v1/read');
+  // The client aborts while ack waits on the bus read: the ack must never reach the bus.
+  const acks = () => seen.filter((entry) => entry.path.endsWith('/ack')).length;
+  const acksBefore = acks();
+  const abort = new AbortController();
+  readGate.promise = new Promise((resolve) => { readGate.release = resolve; });
+  const abandoned = request('/fleet-mcp/mcp', { method: 'POST', signal: abort.signal, headers: {
+    'Content-Type': 'application/json', 'MCP-Protocol-Version': '2025-11-25', Authorization: `Bearer ${token}` },
+  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ack', arguments: { id } } }) })
+    .then(() => 'answered', () => 'aborted');
+  const auditSeen = (match) => stdout.split(/\r?\n/).filter((line) => line.startsWith('{')).map(JSON.parse).some(match);
+  try {
+    for (const deadline = Date.now() + 5000; !readGate.waiting && Date.now() < deadline;) await sleep(10);
+    assert.ok(readGate.waiting, 'the ack never reached the bus read');
+    abort.abort();
+    assert.equal(await abandoned, 'aborted');
+    for (const deadline = Date.now() + 5000; Date.now() < deadline; await sleep(10)) {
+      if (auditSeen((audit) => audit.action === 'ack' && audit.status === 499)) break;
+    }
+    assert.ok(auditSeen((audit) => audit.action === 'ack' && audit.status === 499));
+  } finally {
+    readGate.promise = null;
+    readGate.release();
+  }
+  await sleep(300);
+  assert.equal(acks(), acksBefore);
   const missing = await rpcResult(tool(token, 'read', { id: missingId }));
   assert.equal(missing.isError, true);
   assert.deepEqual(toolData(missing), { status: 404, error: 'not found' });
@@ -598,10 +628,20 @@ try {
   await expect(refresh(clientId, durable.refresh_token), 503);
   await expect(refresh(clientId, durable.refresh_token), 503);
   await rm(blocker, { recursive: true });
-  const recovered = await (await expect(exchange(clientId, outageCode), 200)).json();
+  const stateReasons = () => stdout.split(/\r?\n/).filter((line) => line.includes('"action":"state"')).map((line) => JSON.parse(line).reason);
+  const recoveredLogs = async (count) => {
+    for (const deadline = Date.now() + 2000; Date.now() < deadline; await sleep(20)) {
+      if (stateReasons().filter((reason) => reason === 'save_recovered').length >= count) break;
+    }
+    return stateReasons().filter((reason) => reason === 'save_recovered').length;
+  };
+  assert.equal(await recoveredLogs(0), 0);
+  // The no-op unsubscribe is the first write after recovery: it must flush before answering.
+  assert.deepEqual(await rpcResult(unsubscribeNothing()), {});
+  assert.equal(await recoveredLogs(1), 1);
   // The failed rotations were rolled back, so the flushed family still expects the presented token.
   assert.equal((await readState()).grants[durableFamily].n, 0);
-  assert.deepEqual(await rpcResult(unsubscribeNothing()), {});
+  const recovered = await (await expect(exchange(clientId, outageCode), 200)).json();
   await expect(rpc(recovered.access_token, 'ping'), 200);
   await expect(refresh(clientId, durable.refresh_token), 200);
   assert.equal((await (await expect(admin('list'), 200)).json()).identities.some((entry) => entry.lane === 'outage-lane'), false);
@@ -614,9 +654,11 @@ try {
   await rm(blocker, { recursive: true });
   await expect(admin('revoke', { identity: outage.identity }), 200);
   assert.equal(JSON.parse(await readFile(join(stateDir, 'gateway-state.json'), 'utf8')).identities[outage.identity].enabled, false);
+  assert.equal(await recoveredLogs(2), 2);
   const stateLines = stdout.split(/\r?\n/).filter((line) => line.includes('"action":"state"')).map(JSON.parse);
-  assert.ok(stateLines.length >= 4);
-  assert.ok(stateLines.every((line) => Object.keys(line).join() === 'ts,action,reason' && line.reason === 'save_failed'));
+  assert.ok(stateLines.filter((line) => line.reason === 'save_failed').length >= 4);
+  assert.ok(stateLines.every((line) => Object.keys(line).join() === 'ts,action,reason' &&
+    ['save_failed', 'save_recovered'].includes(line.reason)));
   pass('a storage outage blocks enrollment, code exchange and refresh until state is durable, and keeps revocation in force');
 
   const rateIp = { 'X-Real-IP': '192.0.2.77' };
@@ -685,6 +727,8 @@ try {
 } finally {
   whoamiGate.promise = null;
   whoamiGate.release?.();
+  readGate.promise = null;
+  readGate.release?.();
   await stopGateway();
   await new Promise((resolve) => bus.close(resolve));
   await rm(stateDir, { recursive: true, force: true });

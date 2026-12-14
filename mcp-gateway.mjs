@@ -40,6 +40,8 @@ const MAX_VERIFIED_TOKENS = 4096;
 const AUTH_LIMIT = 10;
 const EVENT = 'fleet.mail';
 const MAX_SUBSCRIPTIONS = 5;
+const MAX_VERIFIED_PER_FAMILY = 10;
+const MAX_VERIFIED = 1024;
 const MAX_CALLBACK_URL = 2048;
 const MAX_CALLBACK_BODY = 256 * 1024;
 const CALLBACK_TIMEOUT = 10_000;
@@ -480,6 +482,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
   function persist() {
     try {
       save();
+      if (dirty) log({ action: 'state', reason: 'save_recovered' });
       dirty = false;
     } catch {
       dirty = true;
@@ -502,7 +505,6 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     return family && family.identity === access.sub && family.client === access.client &&
       now < family.idleUntil && now < family.notAfter ? identity : null;
   };
-  const liveSubscriptions = (id, now) => Object.values(state.subscriptions).filter((sub) => sub.identity === id && sub.expires > now).length;
   // A subscription belongs to one grant family and lives only while that family and its identity do.
   const liveRow = (sub, now = Date.now()) => {
     const family = sub && own(state.grants, sub.fam);
@@ -519,6 +521,22 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     }
     return dropped;
   };
+  // Verified-callback keys are `${family}.${sha256(url)}`, so a family's entries can be counted and dropped.
+  const verifiedKey = (fam, url) => `${fam}.${digest64(url)}`;
+  const verifiedOf = (fam) => Object.keys(state.verified).filter((key) => key.startsWith(`${fam}.`));
+  const pruneVerified = (now) => {
+    let changed = false;
+    for (const [key, until] of Object.entries(state.verified)) {
+      if (until <= now || !Object.hasOwn(state.grants, key.split('.')[0])) changed = delete state.verified[key];
+    }
+    return changed;
+  };
+  // Everything that belongs to a grant family ends with it.
+  const endFamily = (fam) => {
+    delete state.grants[fam];
+    dropSubscriptions((sub) => sub.fam !== fam);
+    for (const key of verifiedOf(fam)) delete state.verified[key];
+  };
   const abortFor = (id) => {
     if (!aborts.has(id)) aborts.set(id, new AbortController());
     return aborts.get(id).signal;
@@ -534,10 +552,12 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
   function pruneState(now) {
     let changed = false;
     for (const [fam, grant] of Object.entries(state.grants)) {
-      if (grant.idleUntil <= now || grant.notAfter <= now) changed = delete state.grants[fam];
+      if (grant.idleUntil > now && grant.notAfter > now) continue;
+      endFamily(fam);
+      changed = true;
     }
     if (dropSubscriptions((sub) => liveRow(sub, now))) changed = true;
-    for (const [key, until] of Object.entries(state.verified)) if (until <= now) changed = delete state.verified[key];
+    if (pruneVerified(now)) changed = true;
     const rids = new Set(Object.values(state.subscriptions).map((sub) => sub.rid));
     for (const rid of notified.keys()) if (!rids.has(rid)) notified.delete(rid);
     if (changed || dirty) persistLater();
@@ -558,9 +578,14 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     const identity = state.identities[id];
     identity.enabled = false;
     identity.gen++;
-    let grants = 0;
-    for (const [fam, grant] of Object.entries(state.grants)) if (grant.identity === id) grants += delete state.grants[fam];
+    // Count the identity's rows before its families end and take their rows with them.
     const subscriptions = dropSubscriptions((sub) => sub.identity !== id);
+    let grants = 0;
+    for (const [fam, grant] of Object.entries(state.grants)) {
+      if (grant.identity !== id) continue;
+      endFamily(fam);
+      grants++;
+    }
     for (const [hash, entry] of verifiedTokens) if (entry.identity === id) verifiedTokens.delete(hash);
     aborts.get(id)?.abort();
     aborts.delete(id);
@@ -686,6 +711,9 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         delete state.subscriptions[subscription];
         notified.delete(rid);
         persistLater();
+      } else if (status === 410 && after?.rid === rid) {
+        // Renewed meanwhile: the row stays, and the next tick re-sends this message under the renewed config.
+        notified.get(rid)?.delete(message.id);
       }
       return (status >= 200 && status < 300) || status === 410 || status === 413 || attempt >= retryDelays.length;
     };
@@ -745,7 +773,13 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
   async function handle(req, res) {
     const [path, query] = req.url.split(/\?(.*)/s, 2);
     const audit = { lane: null, action: 'unknown' };
-    res.once('close', () => log({ ...audit, status: res.writableFinished ? res.statusCode : 499 }));
+    let closed = false;
+    res.once('close', () => {
+      closed = true;
+      log({ ...audit, status: res.writableFinished ? res.statusCode : 499 });
+    });
+    // The client may abort while we await; checked before every dispatch that follows an await.
+    const gone = () => res.destroyed || req.socket.destroyed || (closed && !res.writableEnded);
     const respond = (status, data, headers = {}) => {
       if (res.destroyed || res.writableEnded) return;
       const type = typeof data === 'string' ? 'text/html; charset=utf-8' : JSON_TYPE;
@@ -899,8 +933,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
             }
           } else if (token.n !== grant.n - 1 || now - grant.rotatedAt >= REFRESH_GRACE) {
             // A stale refresh token means two holders; end the whole family and its subscriptions.
-            delete state.grants[token.fam];
-            dropSubscriptions((sub) => sub.fam !== token.fam);
+            endFamily(token.fam);
             persist();
             return fail(400, 'invalid_grant');
           }
@@ -1016,22 +1049,39 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         }
         if (!callbackUrl(delivery.url, allowLoopback) || !webhookKey(delivery.secret) ||
             !(ttlMs === undefined || ttlMs === null || (Number.isSafeInteger(ttlMs) && ttlMs >= 0))) return invalid();
-        // Renewing a live subscription is an update; an expired one being renewed counts as new.
-        const full = () => !liveRow(own(state.subscriptions, subscription)) &&
-          liveSubscriptions(access.sub, Date.now()) >= MAX_SUBSCRIPTIONS;
-        const exhausted = () => rpcError(clientError, -32025, 'Resource exhausted', { limit: 'subscriptions', max: MAX_SUBSCRIPTIONS });
+        // Every other live row of this identity counts, with one predicate at one timestamp; ended families free their slot.
+        const full = () => {
+          const now = Date.now();
+          return Object.entries(state.subscriptions).filter(([id, sub]) =>
+            id !== subscription && sub.identity === access.sub && liveRow(sub, now)).length >= MAX_SUBSCRIPTIONS;
+        };
+        const exhausted = (limit = 'subscriptions', max = MAX_SUBSCRIPTIONS) => rpcError(clientError, -32025, 'Resource exhausted', { limit, max });
         if (full()) return exhausted();
-        const cacheKey = digest64(`${access.fam}\n${delivery.url}`);
+        const cacheKey = verifiedKey(access.fam, delivery.url);
+        // Expired entries go first; then at most 10 per family and 1024 overall.
+        const verificationCap = () => {
+          pruneVerified(Date.now());
+          if (verifiedOf(access.fam).length >= MAX_VERIFIED_PER_FAMILY) return MAX_VERIFIED_PER_FAMILY;
+          return Object.keys(state.verified).length >= MAX_VERIFIED ? MAX_VERIFIED : 0;
+        };
         if (!(own(state.verified, cacheKey) > Date.now())) {
+          let cap = verificationCap();
+          if (cap) return exhausted('verifications', cap);
           const reason = await verifyCallback(delivery.url, delivery.secret, subscription);
           if (reason) return rpcError(clientError, -32015, 'Callback endpoint error', { reason });
           if (!current(access)) return unauthorized(true);
+          cap = verificationCap();
+          if (cap) return exhausted('verifications', cap);
           state.verified[cacheKey] = Date.now() + DAY;
         }
+        if (gone()) return;
         if (!current(access)) return unauthorized(true);
         if (full()) return exhausted();
         const now = Date.now();
-        const expires = now + (ttlMs === undefined ? DAY : ttlMs === null ? 7 * DAY : Math.min(7 * DAY, Math.max(HOUR, ttlMs)));
+        // Never outlives the sign-in that owns it; refreshBefore is exactly the stored expiry.
+        const family = state.grants[access.fam];
+        const expires = Math.min(family.idleUntil, family.notAfter,
+          now + (ttlMs === undefined ? DAY : ttlMs === null ? 7 * DAY : Math.min(7 * DAY, Math.max(HOUR, ttlMs))));
         // Sealed for the subscription lifetime plus the rotation overlap, resealed on every subscribe or renew.
         const seal = (secret) => tokens.seal('state', { secret }, expires - now + SECRET_OVERLAP);
         const prior = own(state.subscriptions, subscription);
@@ -1085,7 +1135,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           verifiedTokens.set(tokenHash, { identity: access.sub, until: access.exp });
         }
       }
-      if (res.destroyed) return;
+      if (gone()) return;
       // Revocation or family loss during the awaits above must stop the dispatch.
       if (!current(access)) return unauthorized(true);
       if (tool.name === 'whoami') return result(toolResult({ lane: identity.lane, identity: access.sub, peers: identity.peers }));
@@ -1098,7 +1148,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (message?.type !== 'fyi' && !identity.peers.includes(message?.from)) {
           return result(toolResult({ status: 403, error: 'recipient not allowed for this lane' }, true));
         }
-        if (res.destroyed) return;
+        if (gone()) return;
         if (!current(access)) return unauthorized(true);
       }
       const bus = await busRequest(upstream, tool.name, key, ip, args);
