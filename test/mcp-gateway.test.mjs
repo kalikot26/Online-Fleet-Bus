@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { blocked } from '../mcp-gateway.mjs';
 import { promisify } from 'node:util';
 import { adminToken } from '../mcp-gateway.mjs';
 
@@ -446,14 +447,42 @@ try {
     [{ url: 'https://10.1.2.3/fleet' }], [{ url: 'https://169.254.169.254/latest' }], [{ url: 'https://[fd00::1]/x' }],
     [{ url: 'https://user:pw@hooks.example/x' }], [{ url: 'https://hooks.example/x#frag' }], [{ url: 'http://localhost:9/x' }],
     [{ secret: 'whsec_c2hvcnQ=' }], [{ secret: 'not-a-secret' }], [{ secret: `whsec_${randomBytes(80).toString('base64')}` }],
-    [{ mode: 'poll' }], [{}, { arguments: { lane: 'mo' } }], [{}, { ttlMs: 'forever' }],
+    [{ secret: `whsec_${randomBytes(23).toString('base64')}` }], [{ secret: `whsec_${randomBytes(65).toString('base64')}` }],
+    [{ secret: `whsec_${randomBytes(23).toString('base64url')}` }], [{ secret: `whsec_${randomBytes(65).toString('base64url')}` }],
+    [{ secret: `whsec_${randomBytes(32).toString('base64')}=` }], [{ secret: `whsec_${randomBytes(32).toString('base64')}A` }],
+    [{ secret: `whsec_${randomBytes(32).toString('base64').slice(0, -1)}!` }],
+    [{ url: `https://hooks.example/${'a'.repeat(4097)}` }], [{ url: 'http://192.168.1.10/fleet' }],
+    [{ mode: 'poll' }], [{}, { arguments: { lane: 'mo' } }], [{}, { arguments: [] }], [{}, { arguments: 'x' }], [{}, { ttlMs: 'forever' }],
     [{}, { ttlMs: 1.5 }], [{}, { ttlMs: -1 }], [{}, { ttlMs: 1e300 }], [{}, { ttlMs: '3600000' }],
   ]) assert.equal((await rpcErr(subscribe(delivery, extra))).code, -32602);
   assert.equal((await rpcErr(subscribe({}, { name: 'x' }, { modern: true }), 400)).code, -32602);
-  assert.deepEqual(await rpcErr(subscribe({ url: 'https://localhost:9/fleet' })),
-    { code: -32015, message: 'Callback endpoint error', data: { reason: 'blocked_address' } });
+  const blockedCallback = { code: -32015, message: 'Callback endpoint error', data: { reason: 'blocked_address' } };
+  assert.deepEqual(await rpcErr(subscribe({ url: 'https://localhost:9/fleet' })), blockedCallback);
+  // ChatGPT's shapes pass validation and reach callback verification (refused here only because localhost is not public).
+  const keyBytes = Buffer.from(webhookSecret.slice(6), 'base64');
+  for (const [delivery, extra] of [
+    [{}, { arguments: null }], [{}, { arguments: undefined }],
+    [{ secret: webhookSecret.replace(/=+$/, '') }], [{ secret: `whsec_${keyBytes.toString('base64url')}` }],
+    [{ url: `https://localhost:9/${'a'.repeat(4000)}` }],
+  ]) assert.deepEqual(await rpcErr(subscribe({ url: 'https://localhost:9/fleet', ...delivery }, extra)), blockedCallback);
+  // Public IPv4 must pass: an IPv6 rule for ::ffff:0:0/96 once blocked every IPv4 callback address.
+  for (const address of ['104.18.38.184', '172.64.149.72', '8.8.8.8', '2a06:98c1:3103::6812:26b8', '2606:4700::1']) {
+    assert.equal(blocked(address), false, `public ${address}`);
+  }
+  for (const address of ['10.1.2.3', '172.16.0.1', '192.168.1.1', '127.0.0.1', '169.254.169.254', '100.64.0.1', '0.0.0.0',
+    '::1', '::', '::ffff:10.1.2.3', '::ffff:8.8.8.8', '64:ff9b::808:808', 'fd00::1', 'fe80::1', '2001:db8::1']) {
+    assert.equal(blocked(address), true, `private ${address}`);
+  }
+  const subscribeAudits = () => auditLines().filter((line) => line.action === 'events/subscribe');
+  const reasons = ['name', 'url', 'secret', 'arguments', 'delivery', 'ttlMs', 'blocked_address'];
+  const audited = () => reasons.every((reason) => subscribeAudits().some((line) => line.reason === reason));
+  for (const deadline = Date.now() + 3000; !audited() && Date.now() < deadline;) await sleep(20);
+  for (const reason of reasons) {
+    assert.ok(subscribeAudits().some((line) => line.reason === reason && line.status === 200), `audit reason ${reason}`);
+  }
+  assert.ok(subscribeAudits().every((line) => /^[a-z_A-Z]+$/.test(line.reason ?? 'none')));
   assert.deepEqual(await rpcResult(rpc(token, 'events/unsubscribe', { name: 'fleet.mail', arguments: {}, delivery: { mode: 'webhook', url: 'https://hooks.example/fleet' } })), {});
-  pass('events list, subscription validation refusing http, private, credentialed and malformed callbacks and secrets');
+  pass('events list, subscription validation refusing http, private, credentialed and malformed callbacks and secrets, accepting ChatGPT request shapes, audited refusal reasons');
 
   const args = { to: 'main-a', topic: 'work', subject, type: 'task', body, reply_to: id,
     branch: 'demo/branch', pr: '42', paths: ['demo.txt'] };

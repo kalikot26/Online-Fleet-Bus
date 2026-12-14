@@ -21,8 +21,9 @@ const host = '127.0.0.1';
 const redirectUri = 'https://chatgpt.example/connector/callback';
 const verifier = randomBytes(32).toString('base64url');
 const challenge = createHash('sha256').update(verifier).digest('base64url');
-const webhookSecret = `whsec_${randomBytes(32).toString('base64')}`;
-const webhookKey = Buffer.from(webhookSecret.slice(6), 'base64');
+// Fixed leading bytes put '+' and '/' in the standard encoding, so the URL-safe form of this key differs from it.
+const webhookKey = Buffer.concat([Buffer.from([0xfb, 0xef, 0xbe, 0xff, 0xff, 0xff]), randomBytes(26)]);
+const webhookSecret = `whsec_${webhookKey.toString('base64')}`;
 const rotatedSecret = `whsec_${randomBytes(32).toString('base64')}`;
 const subject = 'Proof private subject marker';
 const body = 'Proof private body marker';
@@ -477,6 +478,31 @@ try {
   assert.equal((await refresh(cloudC)).status, 400);
   assert.equal(Object.keys((await gatewayState()).verified).length, verifiedBefore - 10);
 
+  // ChatGPT's request shapes: null or omitted arguments, unpadded or URL-safe secrets, a long callback URL.
+  const cloudD = await signIn(cloudEnroll.identity);
+  const unpadded = webhookSecret.replace(/=+$/, '');
+  const urlSafe = `whsec_${webhookKey.toString('base64url')}`;
+  assert.notEqual(urlSafe.slice(6), unpadded.slice(6));
+  const shapes = [
+    { arguments: null, delivery: { mode: 'webhook', url: `${hookUrl}/s0`, secret: unpadded } },
+    { delivery: { mode: 'webhook', url: `${hookUrl}/s1`, secret: urlSafe } },
+    { arguments: {}, delivery: { mode: 'webhook', url: `${hookUrl}/${'s'.repeat(3000)}`, secret: webhookSecret } },
+  ];
+  for (const shape of shapes) {
+    const verifiedShape = receiver.verifications;
+    assert.ok((await (await rpc(cloudD, 'events/subscribe', { name: 'fleet.mail', ...shape })).json()).result?.id);
+    assert.equal(receiver.verifications, verifiedShape + 1);
+  }
+  const rejectedShapes = receiver.rejected;
+  const shapeMail = await sent('mo', 'kalidot-cloud');
+  await until(() => new Set(eventsFor(shapeMail).map((attempt) => attempt.headers['x-mcp-subscription-id'])).size >= 4,
+    'signed delivery to every shape subscription and the original row');
+  assert.equal(receiver.rejected, rejectedShapes);
+  await call(cloud, 'done', { id: shapeMail });
+  for (const shape of shapes) {
+    assert.deepEqual((await (await rpc(cloudD, 'events/unsubscribe', { name: 'fleet.mail', delivery: shape.delivery })).json()).result, {});
+  }
+
   // A row whose secret cannot be opened is never delivered unsigned.
   await stop('gateway');
   const saved = await readState();
@@ -494,14 +520,14 @@ try {
   await startGateway();
   await until(() => eventsFor(unsigned).length, 'delivery after the secret is restored');
   await call(cloud, 'done', { id: unsigned });
-  proof('P6 replayed event deduped per eventId; stale and forged replays refused; subscriptions bound to one grant family and row instance; no unsigned delivery');
+  proof('P6 replayed event deduped per eventId; stale and forged replays refused; subscriptions bound to one grant family and row instance; ChatGPT subscribe shapes verify and deliver signed; no unsigned delivery');
 
   // P7
   const rotated = await refresh(cloud);
   assert.equal(rotated.status, 200);
   cloud = { ...cloud, ...(await rotated.json()) };
   assert.equal((await call(cloud, 'whoami')).data.identity, cloudEnroll.identity);
-  assert.deepEqual(await cli('revoke', '--identity', cloudEnroll.identity), { identity: cloudEnroll.identity, grants: 1, subscriptions: 1 });
+  assert.deepEqual(await cli('revoke', '--identity', cloudEnroll.identity), { identity: cloudEnroll.identity, grants: 2, subscriptions: 1 });
   const refusedCall = await rpc(cloud, 'tools/call', { name: 'poll', arguments: {} });
   assert.equal(refusedCall.status, 401);
   assert.match(refusedCall.headers.get('www-authenticate'), /^Bearer resource_metadata=".*", scope="fleet", error="invalid_token"$/);

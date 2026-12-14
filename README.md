@@ -368,9 +368,13 @@ minute at the default, against the bus default of 120 per minute), shared by
 all of that identity's subscriptions. Raise the interval for lanes near their
 limit.
 
-- Callbacks must be `https` with no credentials or fragment. Hostnames are
-  resolved by the gateway, every address must be public, and the connection
-  goes to the checked address. Redirects are never followed.
+- Callbacks must be `https` with no credentials or fragment, at most 4096
+  characters. Hostnames are resolved by the gateway, every address must be
+  public, and the connection goes to the checked address. Redirects are never
+  followed.
+- `arguments` may be `{}`, `null` or omitted. The `whsec_` secret may use
+  standard or URL-safe base64, with or without padding, and must decode to
+  24 to 64 bytes.
 - A new callback must echo a signed verification challenge. Deliveries use
   Standard Webhooks headers (`webhook-id` = deterministic `eventId`,
   `webhook-timestamp`, `webhook-signature`) and `X-MCP-Subscription-Id`.
@@ -387,8 +391,11 @@ limit.
   revoke), and pending retries stop.
 
 The journal records one line per request (time, lane, identity, action,
-status) and one per delivery outcome. It omits tokens, keys, URLs, secrets and
-message contents.
+status) and one per delivery outcome. A refused `events/subscribe` also logs a
+`reason`: the refused field (`name`, `arguments`, `delivery`, `url`, `secret`,
+`ttlMs`), the limit (`limit_subscriptions`, `limit_verifications`) or the
+callback failure (for example `connection_refused`, `challenge_failed`). It
+omits tokens, keys, URLs, secrets and message contents.
 
 ### Install for MAIN-A
 
