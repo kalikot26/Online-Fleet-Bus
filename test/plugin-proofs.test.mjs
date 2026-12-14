@@ -37,7 +37,7 @@ const secretFile = join(temp, 'token-secret');
 const children = new Map();
 const outputs = { gateway: '', bus: '' };
 const enrolled = [];
-const receiver = { attempts: [], unique: new Set(), verifications: 0, failNext: false, rejected: 0 };
+const receiver = { attempts: [], unique: new Set(), verifications: 0, rejected: 0, fail: null, hold: null };
 let proofs = 0;
 let ipCounter = 0;
 let busPort;
@@ -226,10 +226,19 @@ const hook = http.createServer(async (req, res) => {
   const id = req.headers['webhook-id'];
   const attempt = { id, raw, payload, headers: { ...req.headers }, status: 200 };
   receiver.attempts.push(attempt);
-  if (receiver.failNext && !receiver.unique.has(id)) {
-    receiver.failNext = false;
+  // Faults target a message id, never arrival order; an armed fault waits until the test knows its id.
+  const { fail, hold } = receiver;
+  if (fail || hold) await until(() => fail?.id !== undefined || hold?.id !== undefined, 'fault target id');
+  if (fail && !fail.done && payload.data?.id === fail.id) {
+    fail.done = true;
     attempt.status = 500;
     return reply(500);
+  }
+  if (hold && !hold.used && payload.data?.id === hold.id) {
+    hold.used = true;
+    await hold.gate;
+    attempt.status = 410;
+    return reply(410);
   }
   receiver.unique.add(id);
   reply(200);
@@ -344,9 +353,10 @@ try {
   proof("P5 other lane's inbox denied: cloud cannot touch main-a or cybernest mail, joric-duet cannot touch cloud mail");
 
   // P6
-  receiver.failNext = true;
+  receiver.fail = { id: undefined, done: false };
   const uniqueBefore = receiver.unique.size;
   const replayed = await sent('mo', 'kalidot-cloud');
+  receiver.fail.id = replayed;
   const retried = await until(() => eventsFor(replayed).length >= 2 && eventsFor(replayed), 'retried event');
   assert.deepEqual(retried.map((attempt) => attempt.status), [500, 200]);
   assert.equal(retried[0].id, retried[1].id);
@@ -370,7 +380,26 @@ try {
   assert.equal((await resend(Object.fromEntries(original), captured.raw.replace('fleet.mail', 'fleet.mall'))).status, 401);
   assert.equal(receiver.rejected, rejectedBefore + 2);
   await call(cloud, 'done', { id: replayed });
-  proof('P6 replayed event deduped: retry and post-restart redelivery reuse one eventId, stale and forged replays refused');
+  receiver.fail = null;
+  // A 410 answered for a record that was unsubscribed and re-created meanwhile must not drop the new record.
+  let openGate;
+  receiver.hold = { id: undefined, used: false, gate: new Promise((resolve) => { openGate = resolve; }) };
+  const held = await sent('mo', 'kalidot-cloud');
+  receiver.hold.id = held;
+  await until(() => receiver.hold.used, 'held delivery');
+  const target = { name: 'fleet.mail', arguments: {}, delivery: { mode: 'webhook', url: hookUrl } };
+  assert.deepEqual((await (await rpc(cloud, 'events/unsubscribe', target)).json()).result, {});
+  const recreated = await (await rpc(cloud, 'events/subscribe', { ...target,
+    delivery: { ...target.delivery, secret: webhookSecret } })).json();
+  assert.equal(recreated.result.id, subscription.id);
+  openGate();
+  await until(() => eventsFor(held).some((attempt) => attempt.status === 410), 'stale 410');
+  receiver.hold = null;
+  const afterGone = await sent('mo', 'kalidot-cloud');
+  await until(() => eventsFor(afterGone).length, 'event after stale 410');
+  assert.equal((await cli('list')).identities.find((entry) => entry.identity === cloudEnroll.identity).subscriptions, 1);
+  for (const msgId of [held, afterGone]) await call(cloud, 'done', { id: msgId });
+  proof('P6 replayed event deduped: retry and post-restart redelivery reuse one eventId, stale and forged replays refused, stale 410 keeps a re-created subscription');
 
   // P7
   const rotated = await refresh(cloud);
