@@ -42,7 +42,7 @@ const EVENT = 'fleet.mail';
 const MAX_SUBSCRIPTIONS = 5;
 const MAX_VERIFIED_PER_FAMILY = 10;
 const MAX_VERIFIED = 1024;
-const MAX_CALLBACK_URL = 2048;
+const MAX_CALLBACK_URL = 4096;
 const MAX_CALLBACK_BODY = 256 * 1024;
 const CALLBACK_TIMEOUT = 10_000;
 const SECRET_OVERLAP = 10 * MINUTE;
@@ -51,7 +51,7 @@ const LANE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MESSAGE_ID = /^\d{15}-[a-f0-9]{8}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
-const WEBHOOK_SECRET = /^whsec_([A-Za-z0-9+/]+={0,2})$/;
+const WEBHOOK_SECRET = /^whsec_([A-Za-z0-9+/_-]+)(={0,2})$/;
 const FORWARDED = ['x-forwarded-proto', 'x-real-ip', 'x-forwarded-for', 'cf-connecting-ip'];
 const HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'origin' };
 const JSON_TYPE = 'application/json; charset=utf-8';
@@ -87,8 +87,12 @@ const PRIVATE_RANGES = [
   ['::', 128], ['::1', 128], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['100::', 64], ['2001::', 23], ['2001:db8::', 32],
   ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8],
 ];
-const BLOCKED = new BlockList();
-for (const [network, prefix] of PRIVATE_RANGES) BLOCKED.addSubnet(network, prefix, isIP(network) === 6 ? 'ipv6' : 'ipv4');
+// One list per family: a BlockList holding ::ffff:0:0/96 matches every IPv4 address as IPv4-mapped.
+const BLOCKED = { ipv4: new BlockList(), ipv6: new BlockList() };
+for (const [network, prefix] of PRIVATE_RANGES) {
+  const family = isIP(network) === 6 ? 'ipv6' : 'ipv4';
+  BLOCKED[family].addSubnet(network, prefix, family);
+}
 
 const idSchema = { type: 'string', pattern: '^\\d{15}-[a-f0-9]{8}$' };
 const bodySchema = { type: 'string', maxLength: 8000 };
@@ -191,16 +195,22 @@ function decode(value, max) {
   return bytes.toString('base64url') === value ? bytes : null;
 }
 
+// Standard or URL-safe base64, padded or not; the decoded key must be 24-64 bytes and canonically encoded.
 function webhookKey(secret) {
-  const encoded = WEBHOOK_SECRET.exec(typeof secret === 'string' ? secret : '')?.[1];
-  if (!encoded) return null;
+  const match = WEBHOOK_SECRET.exec(typeof secret === 'string' ? secret : '');
+  if (!match) return null;
+  const encoded = match[1].replace(/-/g, '+').replace(/_/g, '/');
+  if (match[2] && (encoded.length + match[2].length) % 4) return null;
   const bytes = Buffer.from(encoded, 'base64');
-  return bytes.toString('base64') === encoded && bytes.length >= 24 && bytes.length <= 64 ? bytes : null;
+  return bytes.toString('base64').replace(/=+$/, '') === encoded && bytes.length >= 24 && bytes.length <= 64 ? bytes : null;
 }
 
 const loopbackHost = (hostname) => ['127.0.0.1', '[::1]', 'localhost'].includes(hostname);
 const loopbackAddress = (address) => address === '::1' || /^(::ffff:)?127\./.test(address);
-const blocked = (address) => BLOCKED.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4');
+export const blocked = (address) => {
+  const family = isIP(address) === 6 ? 'ipv6' : 'ipv4';
+  return BLOCKED[family].check(address, family);
+};
 
 function callbackUrl(value, allowLoopback) {
   if (typeof value !== 'string' || value.length > MAX_CALLBACK_URL || value.includes('#')) return null;
@@ -1032,10 +1042,15 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
       if (rpc.method === 'events/subscribe' || rpc.method === 'events/unsubscribe') {
         audit.action = rpc.method;
         const { name, arguments: eventArgs, delivery, ttlMs } = rpcParams;
-        const invalid = (data) => rpcError(clientError, -32602, 'Invalid params', data);
-        if (name !== EVENT) return invalid({ kind: 'event' });
-        if ((eventArgs !== undefined && !(object(eventArgs) && !Object.keys(eventArgs).length)) || !object(delivery) ||
-            delivery.mode !== 'webhook' || typeof delivery.url !== 'string' || delivery.url.length > MAX_CALLBACK_URL) return invalid();
+        // The audit names the refused field or failure reason, never a value.
+        const invalid = (field, data) => {
+          audit.reason = field;
+          return rpcError(clientError, -32602, 'Invalid params', data);
+        };
+        if (name !== EVENT) return invalid('name', { kind: 'event' });
+        if (eventArgs != null && !(object(eventArgs) && !Object.keys(eventArgs).length)) return invalid('arguments');
+        if (!object(delivery) || delivery.mode !== 'webhook') return invalid('delivery');
+        if (typeof delivery.url !== 'string' || delivery.url.length > MAX_CALLBACK_URL) return invalid('url');
         // The principal is the grant family: another approval or connector of this identity gets its own row.
         const subscription = tokens.subscriptionId(access.fam, delivery.url);
         if (rpc.method === 'events/unsubscribe') {
@@ -1047,15 +1062,19 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           if (row || dirty) persist();
           return result({});
         }
-        if (!callbackUrl(delivery.url, allowLoopback) || !webhookKey(delivery.secret) ||
-            !(ttlMs === undefined || ttlMs === null || (Number.isSafeInteger(ttlMs) && ttlMs >= 0))) return invalid();
+        if (!callbackUrl(delivery.url, allowLoopback)) return invalid('url');
+        if (!webhookKey(delivery.secret)) return invalid('secret');
+        if (!(ttlMs === undefined || ttlMs === null || (Number.isSafeInteger(ttlMs) && ttlMs >= 0))) return invalid('ttlMs');
         // Every other live row of this identity counts, with one predicate at one timestamp; ended families free their slot.
         const full = () => {
           const now = Date.now();
           return Object.entries(state.subscriptions).filter(([id, sub]) =>
             id !== subscription && sub.identity === access.sub && liveRow(sub, now)).length >= MAX_SUBSCRIPTIONS;
         };
-        const exhausted = (limit = 'subscriptions', max = MAX_SUBSCRIPTIONS) => rpcError(clientError, -32025, 'Resource exhausted', { limit, max });
+        const exhausted = (limit = 'subscriptions', max = MAX_SUBSCRIPTIONS) => {
+          audit.reason = `limit_${limit}`;
+          return rpcError(clientError, -32025, 'Resource exhausted', { limit, max });
+        };
         if (full()) return exhausted();
         const cacheKey = verifiedKey(access.fam, delivery.url);
         // Expired entries go first; then at most 10 per family and 1024 overall.
@@ -1068,7 +1087,10 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           let cap = verificationCap();
           if (cap) return exhausted('verifications', cap);
           const reason = await verifyCallback(delivery.url, delivery.secret, subscription);
-          if (reason) return rpcError(clientError, -32015, 'Callback endpoint error', { reason });
+          if (reason) {
+            audit.reason = reason;
+            return rpcError(clientError, -32015, 'Callback endpoint error', { reason });
+          }
           if (!current(access)) return unauthorized(true);
           cap = verificationCap();
           if (cap) return exhausted('verifications', cap);
