@@ -236,6 +236,7 @@ const hook = http.createServer(async (req, res) => {
   }
   if (hold && !hold.used && payload.data?.id === hold.id) {
     hold.used = true;
+    attempt.status = 'held';
     await hold.gate;
     attempt.status = 410;
     return reply(410);
@@ -353,26 +354,26 @@ try {
   proof("P5 other lane's inbox denied: cloud cannot touch main-a or cybernest mail, joric-duet cannot touch cloud mail");
 
   // P6
+  const distinctIds = (msgId) => new Set(eventsFor(msgId).map((attempt) => attempt.id));
   receiver.fail = { id: undefined, done: false };
-  const uniqueBefore = receiver.unique.size;
   const replayed = await sent('mo', 'kalidot-cloud');
   receiver.fail.id = replayed;
   const retried = await until(() => eventsFor(replayed).length >= 2 && eventsFor(replayed), 'retried event');
   assert.deepEqual(retried.map((attempt) => attempt.status), [500, 200]);
-  assert.equal(retried[0].id, retried[1].id);
-  assert.equal(receiver.unique.size, uniqueBefore + 1);
+  const targetEvent = retried[0].id;
+  assert.deepEqual([...distinctIds(replayed)], [targetEvent]);
+  assert.ok(receiver.unique.has(targetEvent));
   await stop('gateway');
   await startGateway();
   const redelivered = await until(() => eventsFor(replayed).length >= 3 && eventsFor(replayed), 'redelivery after restart');
-  assert.equal(redelivered[2].id, retried[0].id);
-  assert.equal(redelivered[2].payload.eventId, retried[0].payload.eventId);
-  assert.equal(receiver.unique.size, uniqueBefore + 1);
+  assert.equal(redelivered[2].payload.eventId, targetEvent);
+  assert.deepEqual([...distinctIds(replayed)], [targetEvent]);
   const captured = retried[1];
   const resend = (headers, raw = captured.raw) => fetch(hookUrl, { method: 'POST', body: raw, headers: {
     'Content-Type': 'application/json', ...headers } });
   const original = ['webhook-id', 'webhook-timestamp', 'webhook-signature'].map((name) => [name, captured.headers[name]]);
   assert.equal((await resend(Object.fromEntries(original))).status, 200);
-  assert.equal(receiver.unique.size, uniqueBefore + 1);
+  assert.deepEqual([...distinctIds(replayed)], [targetEvent]);
   const staleTs = String(Math.floor(Date.now() / 1000) - 400);
   const staleSig = `v1,${createHmac('sha256', webhookKey).update(`${captured.id}.${staleTs}.${captured.raw}`).digest('base64')}`;
   const rejectedBefore = receiver.rejected;
@@ -381,25 +382,90 @@ try {
   assert.equal(receiver.rejected, rejectedBefore + 2);
   await call(cloud, 'done', { id: replayed });
   receiver.fail = null;
-  // A 410 answered for a record that was unsubscribed and re-created meanwhile must not drop the new record.
-  let openGate;
-  receiver.hold = { id: undefined, used: false, gate: new Promise((resolve) => { openGate = resolve; }) };
+
+  const target = { name: 'fleet.mail', arguments: {}, delivery: { mode: 'webhook', url: hookUrl } };
+  const subscribeAs = async (session) => (await (await rpc(session, 'events/subscribe', { ...target,
+    delivery: { ...target.delivery, secret: webhookSecret } })).json()).result;
+  const readState = async () => JSON.parse(await readFile(join(stateDir, 'gateway-state.json'), 'utf8'));
+  const holdNext = () => {
+    let open;
+    receiver.hold = { id: undefined, used: false, gate: new Promise((resolve) => { open = resolve; }) };
+    return open;
+  };
+  // Unsubscribe + resubscribe while an attempt is in flight: the new row schedules its own delivery,
+  // and the old attempt's 410 does not drop it.
+  let openGate = holdNext();
   const held = await sent('mo', 'kalidot-cloud');
   receiver.hold.id = held;
   await until(() => receiver.hold.used, 'held delivery');
-  const target = { name: 'fleet.mail', arguments: {}, delivery: { mode: 'webhook', url: hookUrl } };
+  const ridBefore = (await readState()).subscriptions[subscription.id].rid;
   assert.deepEqual((await (await rpc(cloud, 'events/unsubscribe', target)).json()).result, {});
-  const recreated = await (await rpc(cloud, 'events/subscribe', { ...target,
-    delivery: { ...target.delivery, secret: webhookSecret } })).json();
-  assert.equal(recreated.result.id, subscription.id);
+  assert.equal((await subscribeAs(cloud)).id, subscription.id);
+  assert.notEqual((await readState()).subscriptions[subscription.id].rid, ridBefore);
+  await until(() => eventsFor(held).some((attempt) => attempt.status === 200), 'successor row delivery while the old attempt is held');
   openGate();
   await until(() => eventsFor(held).some((attempt) => attempt.status === 410), 'stale 410');
-  receiver.hold = null;
   const afterGone = await sent('mo', 'kalidot-cloud');
   await until(() => eventsFor(afterGone).length, 'event after stale 410');
-  assert.equal((await cli('list')).identities.find((entry) => entry.identity === cloudEnroll.identity).subscriptions, 1);
-  for (const msgId of [held, afterGone]) await call(cloud, 'done', { id: msgId });
-  proof('P6 replayed event deduped: retry and post-restart redelivery reuse one eventId, stale and forged replays refused, stale 410 keeps a re-created subscription');
+  // A renewal between an attempt's start and its 410 keeps the row, and every renewal reseals the secret.
+  openGate = holdNext();
+  const renewHeld = await sent('mo', 'kalidot-cloud');
+  receiver.hold.id = renewHeld;
+  await until(() => receiver.hold.used, 'held delivery before renewal');
+  const rowBefore = (await readState()).subscriptions[subscription.id];
+  assert.equal((await subscribeAs(cloud)).id, subscription.id);
+  const rowAfter = (await readState()).subscriptions[subscription.id];
+  assert.deepEqual([rowAfter.rid, rowAfter.rev], [rowBefore.rid, rowBefore.rev + 1]);
+  assert.notEqual(rowAfter.secret, rowBefore.secret);
+  openGate();
+  await until(() => eventsFor(renewHeld).some((attempt) => attempt.status === 410), '410 after renewal');
+  receiver.hold = null;
+  const afterRenew = await sent('mo', 'kalidot-cloud');
+  await until(() => eventsFor(afterRenew).length, 'event after renewal 410');
+  for (const msgId of [held, afterGone, renewHeld, afterRenew]) await call(cloud, 'done', { id: msgId });
+
+  // A second grant family of the same identity has its own row, cannot touch the first, and loses its row when it ends.
+  const cloudB = await signIn(cloudEnroll.identity);
+  const verificationsBefore = receiver.verifications;
+  const subscriptionB = await subscribeAs(cloudB);
+  assert.notEqual(subscriptionB.id, subscription.id);
+  assert.equal(receiver.verifications, verificationsBefore + 1);
+  const cloudSubscriptions = async () => (await cli('list')).identities.find((entry) => entry.identity === cloudEnroll.identity).subscriptions;
+  assert.equal(await cloudSubscriptions(), 2);
+  assert.deepEqual((await (await rpc(cloudB, 'events/unsubscribe', target)).json()).result, {});
+  assert.equal(await cloudSubscriptions(), 1);
+  assert.ok((await readState()).subscriptions[subscription.id]);
+  assert.equal((await subscribeAs(cloudB)).id, subscriptionB.id);
+  const b1 = await (await refresh(cloudB)).json();
+  const b2 = await (await refresh({ ...cloudB, ...b1 })).json();
+  assert.ok(b2.access_token);
+  const replayB = await refresh(cloudB);
+  assert.deepEqual([replayB.status, await replayB.json()], [400, { error: 'invalid_grant' }]);
+  assert.equal(await cloudSubscriptions(), 1);
+  const afterFamilyEnd = await sent('mo', 'kalidot-cloud');
+  await until(() => eventsFor(afterFamilyEnd).length, 'event for the surviving row');
+  await sleep(1500);
+  assert.ok(eventsFor(afterFamilyEnd).every((attempt) => attempt.headers['x-mcp-subscription-id'] === subscription.id));
+  await call(cloud, 'done', { id: afterFamilyEnd });
+
+  // A row whose secret cannot be opened is never delivered unsigned.
+  await stop('gateway');
+  const saved = await readState();
+  const goodSecret = saved.subscriptions[subscription.id].secret;
+  saved.subscriptions[subscription.id].secret = 'AAAA';
+  await writeFile(join(stateDir, 'gateway-state.json'), JSON.stringify(saved));
+  await startGateway();
+  const unsigned = await sent('mo', 'kalidot-cloud');
+  await until(() => outputs.gateway.includes('"reason":"no_key"'), 'no_key outcome');
+  await sleep(1500);
+  assert.equal(eventsFor(unsigned).length, 0);
+  await stop('gateway');
+  saved.subscriptions[subscription.id].secret = goodSecret;
+  await writeFile(join(stateDir, 'gateway-state.json'), JSON.stringify(saved));
+  await startGateway();
+  await until(() => eventsFor(unsigned).length, 'delivery after the secret is restored');
+  await call(cloud, 'done', { id: unsigned });
+  proof('P6 replayed event deduped per eventId; stale and forged replays refused; subscriptions bound to one grant family and row instance; no unsigned delivery');
 
   // P7
   const rotated = await refresh(cloud);
