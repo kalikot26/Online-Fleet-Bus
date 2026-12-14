@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -25,6 +25,15 @@ const subject = 'Demo private subject marker';
 const body = 'Demo private body marker';
 const slowSubject = 'Demo delayed write marker';
 const id = '001800000000000-abcdef12';
+const missingId = '001800000000000-abcdef13';
+const strangerId = '001800000000000-abcdef14';
+const fyiId = '001800000000000-abcdef15';
+const stored = new Map([
+  [id, { id, from: 'mo', to: 'joric-duet', type: 'task' }],
+  [strangerId, { id: strangerId, from: 'cybernest', to: 'joric-duet', type: 'task' }],
+  [fyiId, { id: fyiId, from: 'cybernest', to: 'joric-duet', type: 'fyi' }],
+]);
+const whoamiGate = { promise: null, waiting: false };
 const webhookSecret = `whsec_${randomBytes(32).toString('base64')}`;
 const stateDir = await mkdtemp(join(tmpdir(), 'fleet-mcp-test-'));
 const seen = [];
@@ -52,6 +61,10 @@ const bus = http.createServer(async (req, res) => {
   const action = path.split('/').at(-1);
   const bearer = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
   const payload = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
+  if (action === 'whoami' && whoamiGate.promise) {
+    whoamiGate.waiting = true;
+    await whoamiGate.promise;
+  }
   const lane = lanes.get(createHash('sha256').update(bearer).digest('hex'));
   seen.push({ path, query, method: req.method, lane, payload, ip: req.headers['x-real-ip'] });
   if (bearer) secrets.push(bearer);
@@ -73,7 +86,9 @@ const bus = http.createServer(async (req, res) => {
       data = { ok: false, error: 'refused: looks like a secret (fleet-key). Never put keys, passwords or tokens on the bus.' };
     } else data.ids = [id];
   }
-  else if (action === 'read') {
+  else if (action === 'read' && stored.has(new URLSearchParams(query).get('id'))) {
+    data.message = stored.get(new URLSearchParams(query).get('id'));
+  } else if (action === 'read') {
     status = 404;
     data = { ok: false, error: 'not found', detail: `${bearer} ${subject} ${body}` };
   } else if (action === 'poll') {
@@ -88,12 +103,12 @@ function serveScript(length, value = 42) {
   return `import { serve } from ${JSON.stringify(moduleUrl.href)}; await serve(Buffer.alloc(${length}, ${value}), 0);`;
 }
 
-async function startGateway(ttl = 60, value = 42) {
+async function startGateway(ttl = 60, value = 42, extraEnv = {}) {
   fill = value;
   child = spawn(process.execPath, ['--input-type=module', '--eval', serveScript(32, value)], {
     env: {
       ...childEnv, FLEET_BUS_UPSTREAM: `http://${host}:${bus.address().port}`,
-      FLEET_MCP_ACCESS_TTL_S: String(ttl), FLEET_MCP_STATE: stateDir,
+      FLEET_MCP_ACCESS_TTL_S: String(ttl), FLEET_MCP_STATE: stateDir, ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -118,7 +133,7 @@ async function startGateway(ttl = 60, value = 42) {
 }
 
 const auditLines = () => stdout.split(/\r?\n/).slice(0, -1).filter((line) => line.startsWith('{')).map(JSON.parse)
-  .filter((audit) => audit.action !== 'event');
+  .filter((audit) => audit.action !== 'event' && audit.action !== 'state');
 
 async function stopGateway() {
   if (!child) return;
@@ -167,11 +182,11 @@ const authorizeFields = (clientId) => ({
   client_id: clientId, redirect_uri: redirectUri, response_type: 'code', state, resource,
   code_challenge: challenge, code_challenge_method: 'S256',
 });
-const authorizeGet = (clientId, extra = {}) => request(`/fleet-mcp/authorize?${new URLSearchParams({ ...authorizeFields(clientId), ...extra })}`,
-  { headers: { 'X-Real-IP': `198.51.100.${++ipCounter % 250}` } });
+const authorizeGet = (clientId, extra = {}, ip = `198.51.100.${++ipCounter % 250}`) =>
+  request(`/fleet-mcp/authorize?${new URLSearchParams({ ...authorizeFields(clientId), ...extra })}`, { headers: { 'X-Real-IP': ip } });
 const proceed = (handle, headers = {}) => post('/fleet-mcp/authorize', new URLSearchParams({ request: handle }), headers);
-async function pairing(clientId) {
-  const html = await (await expect(authorizeGet(clientId), 200)).text();
+async function pairing(clientId, ip) {
+  const html = await (await expect(authorizeGet(clientId, {}, ip), 200)).text();
   return { html, code: /<strong>([A-Z2-9]{4}-[A-Z2-9]{4})<\/strong>/.exec(html)[1], handle: /name="request" value="([^"]+)"/.exec(html)[1] };
 }
 async function signIn(clientId, identity) {
@@ -331,8 +346,17 @@ try {
   const rejectedPairing = await pairing(clientId);
   await expect(admin('deny', { pairing: rejectedPairing.code }), 200);
   assert.equal(callbackError(await expect(proceed(rejectedPairing.handle), 303)), 'access_denied');
+  const capIp = '192.0.2.200';
+  const held = [await pairing(clientId, capIp), await pairing(clientId, capIp), await pairing(clientId, capIp)];
+  const capped = await expect(authorizeGet(clientId, {}, capIp), 429);
+  const retryPairing = Number(capped.headers.get('retry-after'));
+  assert.ok(retryPairing > 590 && retryPairing <= 600);
+  await expect(authorizeGet(clientId, {}, '192.0.2.201'), 200);
+  await expect(admin('approve', { pairing: held[0].code, identity: duet.identity }), 200);
+  await pairing(clientId, capIp);
+  await expect(authorizeGet(clientId, {}, capIp), 429);
   assert.equal(seen.length, 0);
-  pass('pairing approval, denial, single-use request handles and origin check');
+  pass('pairing approval, denial, single-use request handles, origin check and per-IP cap on unanswered requests');
 
   await expect(rpc(code, 'ping'), 401);
   const wrongPkce = await expect(exchange(clientId, code, { code_verifier: 'a'.repeat(43) }), 400);
@@ -418,6 +442,7 @@ try {
     [{ url: 'https://user:pw@hooks.example/x' }], [{ url: 'https://hooks.example/x#frag' }], [{ url: 'http://localhost:9/x' }],
     [{ secret: 'whsec_c2hvcnQ=' }], [{ secret: 'not-a-secret' }], [{ secret: `whsec_${randomBytes(80).toString('base64')}` }],
     [{ mode: 'poll' }], [{}, { arguments: { lane: 'mo' } }], [{}, { ttlMs: 'forever' }],
+    [{}, { ttlMs: 1.5 }], [{}, { ttlMs: -1 }], [{}, { ttlMs: 1e300 }], [{}, { ttlMs: '3600000' }],
   ]) assert.equal((await rpcErr(subscribe(delivery, extra))).code, -32602);
   assert.equal((await rpcErr(subscribe({}, { name: 'x' }, { modern: true }), 400)).code, -32602);
   assert.deepEqual(await rpcErr(subscribe({ url: 'https://localhost:9/fleet' })),
@@ -457,10 +482,17 @@ try {
     assert.equal(last.lane, 'joric-duet');
     assert.deepEqual(last.payload, input);
   }
-  const missing = await rpcResult(tool(token, 'read', { id }));
+  const stranger = await rpcResult(tool(token, 'ack', { id: strangerId, body }));
+  assert.deepEqual(toolData(stranger), { status: 403, error: 'recipient not allowed for this lane' });
+  assert.equal(seen.at(-1).path, '/fleet-bus/v1/read');
+  assert.deepEqual(toolData(await rpcResult(tool(token, 'ack', { id: fyiId }))), { ok: true });
+  assert.equal(seen.at(-1).path, '/fleet-bus/v1/ack');
+  assert.deepEqual(toolData(await rpcResult(tool(token, 'ack', { id: missingId }))), { status: 404, error: 'not found' });
+  assert.equal(seen.at(-1).path, '/fleet-bus/v1/read');
+  const missing = await rpcResult(tool(token, 'read', { id: missingId }));
   assert.equal(missing.isError, true);
   assert.deepEqual(toolData(missing), { status: 404, error: 'not found' });
-  assert.equal(seen.at(-1).query, `id=${id}`);
+  assert.equal(seen.at(-1).query, `id=${missingId}`);
   const failedPoll = await rpcResult(tool(token, 'poll', {}));
   assert.equal(failedPoll.isError, true);
   assert.deepEqual(toolData(failedPoll), { status: 503, error: 'upstream_error' });
@@ -492,6 +524,12 @@ try {
   assert.equal(whoamiCalls(), beforeRecheck + 1);
   lanes.set(duet.digest, 'joric-duet');
   assert.equal(toolData(await rpcResult(tool(token, 'whoami'))).lane, 'joric-duet');
+  lanes.delete(duet.digest);
+  const rejectedAck = await expect(tool(token, 'ack', { id }), 401);
+  assert.equal(rejectedAck.headers.get('www-authenticate'), `${challengeHeader}, error="invalid_token"`);
+  assert.equal(seen.at(-1).path, '/fleet-bus/v1/read');
+  lanes.set(duet.digest, 'joric-duet');
+  assert.equal(toolData(await rpcResult(tool(token, 'whoami'))).lane, 'joric-duet');
   pass('lane recheck for new tokens, and a bus-rejected key returns an OAuth invalid_token challenge');
 
   const timedOut = await rpcResult(tool(token, 'send', { ...args, subject: slowSubject }));
@@ -504,7 +542,17 @@ try {
   const pendingCode = await signIn(clientId, duet.identity);
   const pendingPairing = await pairing(clientId);
   await expect(admin('approve', { pairing: pendingPairing.code, identity: duet.identity }), 200);
+  // Revoke while a tool call waits on the bus lane check: the call must not reach the bus afterwards.
+  whoamiGate.promise = new Promise((resolve) => { whoamiGate.release = resolve; });
+  const inFlight = tool(beforeRevoke.access_token, 'send', args);
+  while (!whoamiGate.waiting) await sleep(10);
+  const sendsBeforeRevoke = seen.filter((entry) => entry.path.endsWith('/send')).length;
   const revoked = await (await expect(admin('revoke', { identity: duet.identity }), 200)).json();
+  whoamiGate.promise = null;
+  whoamiGate.release();
+  const cut = await expect(inFlight, 401);
+  assert.equal(cut.headers.get('www-authenticate'), `${challengeHeader}, error="invalid_token"`);
+  assert.equal(seen.filter((entry) => entry.path.endsWith('/send')).length, sendsBeforeRevoke);
   assert.equal(revoked.identity, duet.identity);
   assert.ok(revoked.grants >= 2);
   const revokedCall = await expect(rpc(beforeRevoke.access_token, 'ping'), 401);
@@ -524,6 +572,34 @@ try {
   const fresh = await credentialFor(clientId, duet2.identity);
   assert.equal(toolData(await rpcResult(tool(fresh.access_token, 'whoami'))).identity, duet2.identity);
   pass('revocation ends access, refresh, codes and approvals at once; the lane re-enrolls under a new identity and key');
+
+  // Storage outage: nothing is issued or accepted until state is durable, and revoke containment stays.
+  const blocker = join(stateDir, 'gateway-state.json.tmp');
+  const durable = await credentialFor(clientId, duet2.identity);
+  const outageCode = await signIn(clientId, duet2.identity);
+  await mkdir(blocker);
+  assert.deepEqual(await (await expect(admin('enroll', { lane: 'outage-lane', peers: ['mo'] }), 503)).json(), { error: 'temporarily_unavailable' });
+  await expect(exchange(clientId, outageCode), 503);
+  await expect(refresh(clientId, durable.refresh_token), 503);
+  await expect(refresh(clientId, durable.refresh_token), 503);
+  await rm(blocker, { recursive: true });
+  const recovered = await (await expect(exchange(clientId, outageCode), 200)).json();
+  await expect(rpc(recovered.access_token, 'ping'), 200);
+  await expect(refresh(clientId, durable.refresh_token), 200);
+  assert.equal((await (await expect(admin('list'), 200)).json()).identities.some((entry) => entry.lane === 'outage-lane'), false);
+  const outage = await enroll('outage-lane', ['mo']);
+  const outageSession = await credentialFor(clientId, outage.identity);
+  await mkdir(blocker);
+  assert.deepEqual(await (await expect(admin('revoke', { identity: outage.identity }), 503)).json(), { error: 'revoked_in_memory_not_persisted' });
+  await expect(rpc(outageSession.access_token, 'ping'), 401);
+  await expect(refresh(clientId, outageSession.refresh_token), 400);
+  await rm(blocker, { recursive: true });
+  await expect(admin('revoke', { identity: outage.identity }), 200);
+  assert.equal(JSON.parse(await readFile(join(stateDir, 'gateway-state.json'), 'utf8')).identities[outage.identity].enabled, false);
+  const stateLines = stdout.split(/\r?\n/).filter((line) => line.includes('"action":"state"')).map(JSON.parse);
+  assert.ok(stateLines.length >= 4);
+  assert.ok(stateLines.every((line) => Object.keys(line).join() === 'ts,action,reason' && line.reason === 'save_failed'));
+  pass('a storage outage blocks enrollment, code exchange and refresh until state is durable, and keeps revocation in force');
 
   const rateIp = { 'X-Real-IP': '192.0.2.77' };
   for (let i = 0; i < 10; i++) await expect(exchange(clientId, code, {}, rateIp), 400);
@@ -549,7 +625,7 @@ try {
   assert.equal(stateFile.includes('fbk_'), false);
 
   await stopGateway();
-  await startGateway(60, 43);
+  await startGateway(60, 43, { FLEET_MCP_REFRESH_IDLE_S: '2' });
   await expect(rpc(fresh.access_token, 'ping'), 401);
   await expect(refresh(clientId, afterRestart.refresh_token), 400);
   await expect(authorizeGet(clientId), 400);
@@ -560,6 +636,20 @@ try {
   await expect(rpc(rotated2.access_token, 'ping'), 200);
   assert.equal(toolData(await rpcResult(tool(rotated2.access_token, 'whoami'))).lane, 'joric-duet');
   pass('secret rotation revokes old tokens, refresh tokens and client IDs, and permits re-enrollment and fresh sign-in');
+
+  const famA = await credentialFor(rotatedClient, duet3.identity);
+  const famB = await credentialFor(rotatedClient, duet3.identity);
+  const a1 = await (await expect(refresh(rotatedClient, famA.refresh_token), 200)).json();
+  await sleep(1500);
+  const a2 = await (await expect(refresh(rotatedClient, a1.refresh_token), 200)).json();
+  await sleep(1000);
+  const idleChallenge = await expect(rpc(famB.access_token, 'ping'), 401);
+  assert.match(idleChallenge.headers.get('www-authenticate'), /error="invalid_token"/);
+  await expect(rpc(a2.access_token, 'ping'), 200);
+  assert.deepEqual(await (await expect(refresh(rotatedClient, famA.refresh_token), 400)).json(), { error: 'invalid_grant' });
+  await expect(refresh(rotatedClient, a2.refresh_token), 400);
+  await expect(rpc(a2.access_token, 'ping'), 401);
+  pass('idle family deadline ends access tokens, and a superseded refresh token past its idle window still ends the family');
 
   await stopGateway();
   for (const marker of [...markers, ...secrets, code, issuedBeforeRestart, token, credential.refresh_token, family.refresh_token,

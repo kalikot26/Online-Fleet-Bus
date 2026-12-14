@@ -28,7 +28,8 @@ const DAY = 24 * HOUR;
 const FAMILY_LIFETIME = 90 * DAY;
 const REFRESH_GRACE = 30_000;
 const PAIRING_TTL = 10 * MINUTE;
-const MAX_PAIRINGS = 64;
+const MAX_PAIRINGS = 256;
+const MAX_PAIRINGS_PER_IP = 3;
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_BODY = 32_768;
 const MAX_BUS_BODY = 9 * 1024 * 1024;
@@ -107,7 +108,8 @@ const TOOLS = [
     pr: refSchema,
     paths: { type: 'array', items: refSchema, maxItems: 20 },
   }, ['to', 'topic', 'subject', 'body']) },
-  { name: 'ack', description: 'Acknowledge a pending message and close it. The receipt body is optional.',
+  { name: 'ack', description: 'Acknowledge a pending message and close it. The receipt body is optional. ' +
+    'The receipt goes to the sender, so it must be one of this connector\'s peers; use done to close other messages.',
     inputSchema: schema({ id: idSchema, body: bodySchema }, ['id']) },
   { name: 'done', description: 'Close a pending message without sending a receipt.', inputSchema: schema({ id: idSchema }, ['id']) },
 ];
@@ -472,9 +474,33 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
   const inflight = new Set();
   const aborts = new Map();
 
+  let dirty = false;
+
+  // Credentials and acceptances go out only after the state that backs them is on disk.
+  function persist() {
+    try {
+      save();
+      dirty = false;
+    } catch {
+      dirty = true;
+      log({ action: 'state', reason: 'save_failed' });
+      throw new HttpError(503, 'temporarily_unavailable');
+    }
+  }
+  const persistLater = () => {
+    try { persist(); } catch { /* dirty stays set; the minute timer retries */ }
+  };
+
   const enabled = (id, gen) => {
     const identity = own(state.identities, id);
     return identity?.enabled && identity.gen === gen ? identity : null;
+  };
+  // Re-read after every await: the identity, its generation and the token's refresh family must all still hold.
+  const current = (access, now = Date.now()) => {
+    const identity = enabled(access.sub, access.gen);
+    const family = identity && own(state.grants, access.fam);
+    return family && family.identity === access.sub && family.client === access.client &&
+      now < family.idleUntil && now < family.notAfter ? identity : null;
   };
   const liveSubscriptions = (id, now) => Object.values(state.subscriptions).filter((sub) => sub.identity === id && sub.expires > now).length;
   const abortFor = (id) => {
@@ -499,7 +525,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     }
     for (const [key, until] of Object.entries(state.verified)) if (until <= now) changed = delete state.verified[key];
     for (const id of notified.keys()) if (!Object.hasOwn(state.subscriptions, id)) notified.delete(id);
-    if (changed) save();
+    if (changed || dirty) persistLater();
   }
 
   function retryAfter(ip, action, now) {
@@ -526,8 +552,9 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     for (const [hash, entry] of verifiedTokens) if (entry.identity === id) verifiedTokens.delete(hash);
     aborts.get(id)?.abort();
     aborts.delete(id);
-    save();
-    return { identity: id, grants, subscriptions };
+    // Containment above stays even if the write fails; the operator must see that it is not durable.
+    try { persist(); } catch { return [503, { error: 'revoked_in_memory_not_persisted' }]; }
+    return [200, { identity: id, grants, subscriptions }];
   }
 
   function adminOp(body, audit) {
@@ -546,7 +573,10 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
       let id;
       do id = `${lane}.${randomBytes(4).toString('hex')}`; while (Object.hasOwn(state.identities, id));
       state.identities[id] = { lane, peers, enabled: true, gen: 1, created: new Date(now).toISOString() };
-      save();
+      try { persist(); } catch (error) {
+        delete state.identities[id];
+        throw error;
+      }
       audit.identity = id;
       return [201, { identity: id, lane, peers, digest: sha256(tokens.laneKey(id)).toString('hex') }];
     }
@@ -571,7 +601,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
       const identity = own(state.identities, body.identity);
       if (!identity) return [404, { error: 'unknown_identity' }];
       Object.assign(audit, { lane: identity.lane, identity: body.identity });
-      return [200, revoke(body.identity)];
+      return revoke(body.identity);
     }
     if (op === 'list') {
       const count = (record, id) => Object.values(record).filter((item) => item.identity === id).length;
@@ -608,10 +638,10 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     const { identity: id, gen } = state.subscriptions[subscription];
     const body = JSON.stringify({ eventId, name: EVENT, timestamp: message.ts, data: { id: message.id }, cursor: null });
     let attempt = 0;
-    const run = async () => {
+    const attemptDelivery = async () => {
       const sub = own(state.subscriptions, subscription);
       const now = Date.now();
-      if (!sub || sub.expires <= now || sub.gen !== gen || !enabled(id, gen)) return inflight.delete(eventId);
+      if (!sub || sub.expires <= now || sub.gen !== gen || !enabled(id, gen)) return true;
       const keys = [sub.secret, ...(sub.previous && sub.previous.until > now ? [sub.previous.secret] : [])]
         .map((sealed) => webhookKey(tokens.open('state', sealed)?.secret)).filter(Boolean);
       attempt++;
@@ -627,15 +657,19 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
       }
       log({ action: 'event', identity: id, ...outcome, attempt });
       const { status } = outcome;
-      if (status === 410 && Object.hasOwn(state.subscriptions, subscription)) {
+      // Only the record this attempt delivered for; a re-created subscription under the same id stays.
+      if (status === 410 && state.subscriptions[subscription] === sub) {
         delete state.subscriptions[subscription];
         notified.delete(subscription);
-        save();
+        persistLater();
       }
-      if ((status >= 200 && status < 300) || status === 410 || status === 413 || attempt >= retryDelays.length) {
-        return inflight.delete(eventId);
-      }
-      setTimeout(run, retryDelays[attempt]).unref();
+      return (status >= 200 && status < 300) || status === 410 || status === 413 || attempt >= retryDelays.length;
+    };
+    const run = async () => {
+      let finished = true;
+      try { finished = await attemptDelivery(); } catch { log({ action: 'event', identity: id, reason: 'internal', attempt }); }
+      if (finished) inflight.delete(eventId);
+      else setTimeout(run, retryDelays[attempt]).unref();
     };
     setTimeout(run, retryDelays[0]).unref();
   }
@@ -652,29 +686,39 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (!byIdentity.has(sub.identity)) byIdentity.set(sub.identity, []);
         byIdentity.get(sub.identity).push(subscription);
       }
+      // Rows are re-read after every await, and one identity's failure never ends the pass for the others.
       for (const [id, subscriptions] of byIdentity) {
-        const identity = own(state.identities, id);
-        if (!identity?.enabled || subscriptions.some((subscription) => state.subscriptions[subscription].gen !== identity.gen)) {
-          for (const subscription of subscriptions) delete state.subscriptions[subscription];
-          save();
-          continue;
-        }
-        const bus = await busRequest(upstream, 'poll', tokens.laneKey(id), HOST);
-        if (!bus.data) continue;
-        if (bus.data.lane !== identity.lane || !Array.isArray(bus.data.messages)) {
-          log({ action: 'event', identity: id, reason: 'lane_mismatch' });
-          continue;
-        }
-        const messages = bus.data.messages.filter((msg) => object(msg) && msg.type !== 'fyi' && matches(MESSAGE_ID, msg.id));
-        for (const subscription of subscriptions) {
-          if (!enabled(id, identity.gen) || !Object.hasOwn(state.subscriptions, subscription)) continue;
-          const seen = notified.get(subscription) ?? new Set();
-          for (const msg of messages) if (!seen.has(msg.id)) deliver(subscription, msg);
-          notified.set(subscription, new Set(messages.map((msg) => msg.id)));
+        try {
+          const identity = own(state.identities, id);
+          const live = (gen) => subscriptions.filter((subscription) => {
+            const sub = own(state.subscriptions, subscription);
+            return sub && sub.gen === gen && sub.expires > Date.now();
+          });
+          if (!identity?.enabled) {
+            for (const subscription of subscriptions) delete state.subscriptions[subscription];
+            persistLater();
+            continue;
+          }
+          const { gen, lane } = identity;
+          if (!live(gen).length) continue;
+          const bus = await busRequest(upstream, 'poll', tokens.laneKey(id), HOST);
+          if (!bus.data || !enabled(id, gen)) continue;
+          if (bus.data.lane !== lane || !Array.isArray(bus.data.messages)) {
+            log({ action: 'event', identity: id, reason: 'lane_mismatch' });
+            continue;
+          }
+          const messages = bus.data.messages.filter((msg) => object(msg) && msg.type !== 'fyi' && matches(MESSAGE_ID, msg.id));
+          for (const subscription of live(gen)) {
+            const seen = notified.get(subscription) ?? new Set();
+            for (const msg of messages) if (!seen.has(msg.id)) deliver(subscription, msg);
+            notified.set(subscription, new Set(messages.map((msg) => msg.id)));
+          }
+        } catch {
+          log({ action: 'event', identity: id, reason: 'internal' });
         }
       }
-    } catch (error) {
-      log({ action: 'event', reason: 'internal', error: error.code ?? 'error' });
+    } catch {
+      log({ action: 'event', reason: 'internal' });
     } finally {
       ticking = false;
     }
@@ -786,7 +830,14 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           if (!validResource(resource)) return callback(uri, state, 'error', 'invalid_target');
           if (scope !== SCOPE && scope !== '') return callback(uri, state, 'error', 'invalid_scope');
           prune(now);
-          if (pairings.size >= MAX_PAIRINGS) return fail(503, 'temporarily_unavailable');
+          // Only unanswered requests count; approved or denied ones are bounded by admin actions and never evicted.
+          const waiting = [...pairings.values()].filter((pending) => !pending.identity && !pending.denied && pending.expires > now);
+          const mine = waiting.filter((pending) => pending.ip === ip);
+          if (mine.length >= MAX_PAIRINGS_PER_IP) {
+            const oldest = Math.min(...mine.map((pending) => pending.expires));
+            return fail(429, 'rate_limited', { 'Retry-After': Math.max(1, Math.ceil((oldest - now) / 1000)) });
+          }
+          if (waiting.length >= MAX_PAIRINGS) return fail(503, 'temporarily_unavailable');
           const codes = new Set([...pairings.values()].map((pending) => pending.pairing));
           let pairing;
           do {
@@ -794,7 +845,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
             pairing = `${chars.slice(0, 4)}-${chars.slice(4)}`;
           } while (codes.has(pairing));
           const pending = { handle: randomBytes(32).toString('base64url'), pairing, clientId, uri, challenge, state, resource, scope,
-            origin: new URL(uri).origin, created: now, expires: now + PAIRING_TTL, identity: null, gen: 0, denied: false };
+            origin: new URL(uri).origin, ip, created: now, expires: now + PAIRING_TTL, identity: null, gen: 0, denied: false };
           pairings.set(pending.handle, pending);
           return page(pending);
         }
@@ -804,10 +855,16 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (!redirects) return fail(400, 'invalid_client');
         if (!validResource(resource)) return fail(400, 'invalid_target');
         const client = digest64(clientId);
-        const issue = (fam, grant) => respond(200, {
-          access_token: tokens.seal('access', { sub: grant.identity, gen: grant.gen, fam, client }, ttl * 1000),
-          token_type: 'Bearer', expires_in: ttl, refresh_token: tokens.seal('refresh', { fam, n: grant.n }, idle), scope: SCOPE,
-        });
+        const issue = (fam, grant) => {
+          if (dirty) persist();
+          // The envelope lives as long as the family, so a superseded token still opens and trips reuse detection.
+          // Idle and absolute deadlines are enforced from the grant row.
+          return respond(200, {
+            access_token: tokens.seal('access', { sub: grant.identity, gen: grant.gen, fam, client }, ttl * 1000),
+            token_type: 'Bearer', expires_in: ttl, scope: SCOPE,
+            refresh_token: tokens.seal('refresh', { fam, n: grant.n }, grant.notAfter - Date.now()),
+          });
+        };
         if (grantType === 'refresh_token') {
           const token = tokens.open('refresh', fields.refresh_token);
           const grant = token && own(state.grants, token.fam);
@@ -816,11 +873,11 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           Object.assign(audit, { lane: identity.lane, identity: grant.identity });
           if (token.n === grant.n) {
             Object.assign(grant, { n: grant.n + 1, rotatedAt: now, idleUntil: Math.min(now + idle, grant.notAfter) });
-            save();
+            persist();
           } else if (token.n !== grant.n - 1 || now - grant.rotatedAt >= REFRESH_GRACE) {
             // A stale refresh token means two holders; end the whole family.
             delete state.grants[token.fam];
-            save();
+            persist();
             return fail(400, 'invalid_grant');
           }
           return issue(token.fam, grant);
@@ -835,11 +892,15 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (redeemed.has(fingerprint)) return fail(400, 'invalid_grant');
         if (redeemed.size >= MAX_REDEEMED_CODES) prune(now);
         if (redeemed.size >= MAX_REDEEMED_CODES) return fail(503, 'temporarily_unavailable');
-        redeemed.set(fingerprint, grant.exp);
         const fam = randomBytes(16).toString('base64url');
         state.grants[fam] = { identity: grant.identity, gen: grant.gen, client, n: 0, rotatedAt: 0,
           idleUntil: Math.min(now + idle, now + FAMILY_LIFETIME), notAfter: now + FAMILY_LIFETIME };
-        save();
+        try { persist(); } catch (error) {
+          // No token was issued, so the code stays redeemable for a retry.
+          delete state.grants[fam];
+          throw error;
+        }
+        redeemed.set(fingerprint, grant.exp);
         return issue(fam, state.grants[fam]);
       }
       if (path !== `${PREFIX}/mcp`) return fail(404, 'not_found');
@@ -847,12 +908,12 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
       if (req.headers.origin !== undefined && req.headers.origin !== ISSUER) return fail(403, 'invalid_origin');
       const bearer = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
       const access = tokens.open('access', bearer);
-      const identity = access && enabled(access.sub, access.gen);
-      const family = identity && own(state.grants, access.fam);
-      if (!family || family.identity !== access.sub || family.client !== access.client) return unauthorized(req.headers.authorization);
+      const identity = access && current(access);
+      if (!identity) return unauthorized(req.headers.authorization);
       Object.assign(audit, { lane: identity.lane, identity: access.sub });
       if (req.method !== 'POST') return method('POST');
       const raw = await bodyText(req, 'application/json');
+      if (!current(access)) return unauthorized(true);
       const envelope = { jsonrpc: '2.0', id: null };
       const rpcError = (status, code, message, data) => respond(status, { ...envelope, error: { code, message, data } });
       let rpc;
@@ -923,13 +984,14 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           if (Object.hasOwn(state.subscriptions, subscription)) {
             delete state.subscriptions[subscription];
             notified.delete(subscription);
-            save();
+            persist();
           }
           return result({});
         }
         if (!callbackUrl(delivery.url, allowLoopback) || !webhookKey(delivery.secret) ||
-            !(ttlMs === undefined || ttlMs === null || Number.isFinite(ttlMs))) return invalid();
-        const full = () => !Object.hasOwn(state.subscriptions, subscription) &&
+            !(ttlMs === undefined || ttlMs === null || (Number.isSafeInteger(ttlMs) && ttlMs >= 0))) return invalid();
+        // Renewing a live subscription is an update; an expired one being renewed counts as new.
+        const full = () => !(own(state.subscriptions, subscription)?.expires > Date.now()) &&
           liveSubscriptions(access.sub, Date.now()) >= MAX_SUBSCRIPTIONS;
         const exhausted = () => rpcError(clientError, -32025, 'Resource exhausted', { limit: 'subscriptions', max: MAX_SUBSCRIPTIONS });
         if (full()) return exhausted();
@@ -937,25 +999,32 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (!(own(state.verified, cacheKey) > Date.now())) {
           const reason = await verifyCallback(delivery.url, delivery.secret, subscription);
           if (reason) return rpcError(clientError, -32015, 'Callback endpoint error', { reason });
-          if (!enabled(access.sub, access.gen)) return unauthorized(true);
+          if (!current(access)) return unauthorized(true);
           state.verified[cacheKey] = Date.now() + DAY;
         }
+        if (!current(access)) return unauthorized(true);
         if (full()) return exhausted();
         const now = Date.now();
         const expires = now + (ttlMs === undefined ? DAY : ttlMs === null ? 7 * DAY : Math.min(7 * DAY, Math.max(HOUR, ttlMs)));
         const sealed = tokens.seal('state', { secret: delivery.secret }, SEALED_SECRET_TTL);
-        const current = own(state.subscriptions, subscription);
-        if (!current) {
+        const existing = own(state.subscriptions, subscription);
+        const before = existing && { ...existing };
+        if (!existing) {
           state.subscriptions[subscription] = { identity: access.sub, gen: access.gen, url: delivery.url, name: EVENT,
             secret: sealed, previous: null, expires };
         } else {
-          if (tokens.open('state', current.secret)?.secret !== delivery.secret) {
-            current.previous = { secret: current.secret, until: now + SECRET_OVERLAP };
-            current.secret = sealed;
+          if (tokens.open('state', existing.secret)?.secret !== delivery.secret) {
+            existing.previous = { secret: existing.secret, until: now + SECRET_OVERLAP };
+            existing.secret = sealed;
           }
-          current.expires = expires;
+          existing.expires = expires;
         }
-        save();
+        try { persist(); } catch (error) {
+          // Not accepted, so not delivered to either.
+          if (existing) Object.assign(existing, before);
+          else delete state.subscriptions[subscription];
+          throw error;
+        }
         return result({ id: subscription, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false });
       }
       if (rpc.method !== 'tools/call') return rpcError(modern ? 404 : 200, -32601, 'Method not found');
@@ -987,7 +1056,20 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         }
       }
       if (res.destroyed) return;
+      // Revocation or family loss during the awaits above must stop the dispatch.
+      if (!current(access)) return unauthorized(true);
       if (tool.name === 'whoami') return result(toolResult({ lane: identity.lane, identity: access.sub, peers: identity.peers }));
+      if (tool.name === 'ack') {
+        // The receipt goes to the sender, so it follows the same peer lock as send. FYI acks only close.
+        const read = await busRequest(upstream, 'read', key, ip, { id: args.id });
+        if (read.status === 401) return busRejected();
+        if (!read.data) return result(toolResult(read, true));
+        const message = read.data.message;
+        if (message?.type !== 'fyi' && !identity.peers.includes(message?.from)) {
+          return result(toolResult({ status: 403, error: 'recipient not allowed for this lane' }, true));
+        }
+        if (!current(access)) return unauthorized(true);
+      }
       const bus = await busRequest(upstream, tool.name, key, ip, args);
       if (bus.status === 401) return busRejected();
       return result(bus.data ? toolResult(bus.data) : toolResult(bus, true));
@@ -1007,9 +1089,13 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(port, HOST, resolve));
   setInterval(() => {
-    const now = Date.now();
-    prune(now);
-    pruneState(now);
+    try {
+      const now = Date.now();
+      prune(now);
+      pruneState(now);
+    } catch {
+      log({ action: 'state', reason: 'prune_failed' });
+    }
   }, MINUTE).unref();
   setInterval(tick, eventPoll).unref();
   console.log(`fleet-mcp listening on ${HOST}:${server.address().port}`);
