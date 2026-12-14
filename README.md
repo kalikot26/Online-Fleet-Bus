@@ -330,6 +330,9 @@ per-request protocol and legacy initialization. Tests:
   takes effect in memory but the CLI fails with
   `revoked_in_memory_not_persisted`. A restart before storage recovers would
   re-enable the identity, so fix the storage and run the same revoke again.
+  The same holds for a family ended by refresh-token reuse: during a storage
+  outage, containment is in memory only until the write succeeds, so fix
+  storage before restarting fleet-mcp.
 - **Tools**: `send` refuses `all` and any lane not in the identity's `peers`
   before calling the bus. `ack` sends a receipt to the sender, so it is refused
   unless the sender is a peer (FYI acks only close); use `done` instead. Oversized bodies are refused before the bus. The lane
@@ -364,6 +367,10 @@ for identities with live subscriptions and ignores FYI messages.
   `eventId`, so receivers dedupe.
 - At most 5 subscriptions per identity. TTL defaults to 24 h, clamped to
   1 h to 7 days. A new secret is dual-signed with the old one for 10 minutes.
+- A subscription belongs to the sign-in (refresh family) that created it.
+  Another sign-in of the same identity gets its own subscription and cannot
+  change this one. It ends when its family ends (expiry, refresh reuse or
+  revoke), and pending retries stop.
 
 The journal records one line per request (time, lane, identity, action,
 status) and one per delivery outcome. It omits tokens, keys, URLs, secrets and
