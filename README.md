@@ -330,9 +330,16 @@ per-request protocol and legacy initialization. Tests:
   takes effect in memory but the CLI fails with
   `revoked_in_memory_not_persisted`. A restart before storage recovers would
   re-enable the identity, so fix the storage and run the same revoke again.
-  The same holds for a family ended by refresh-token reuse: during a storage
-  outage, containment is in memory only until the write succeeds, so fix
-  storage before restarting fleet-mcp.
+  During a storage outage all containment (revoke, refresh-reuse detection,
+  a `410` removing a subscription) is in memory only until a write succeeds.
+  Fix storage, then wait for `save_recovered` in the journal before restarting
+  fleet-mcp:
+
+  ```sh
+  journalctl -u fleet-mcp --since "-1h" --no-pager | grep -E '"reason":"save_(failed|recovered)"'
+  ```
+
+  The last matching line must be `save_recovered`.
 - **Tools**: `send` refuses `all` and any lane not in the identity's `peers`
   before calling the bus. `ack` sends a receipt to the sender, so it is refused
   unless the sender is a peer (FYI acks only close); use `done` instead. Oversized bodies are refused before the bus. The lane
@@ -344,7 +351,8 @@ per-request protocol and legacy initialization. Tests:
   (webhook secrets encrypted) and verified callbacks. A malformed file stops
   startup; restore it or move it aside. While the file cannot be written the
   gateway issues no tokens and accepts no enrollments or subscriptions (HTTP
-  503), and logs `save_failed`. Pairing requests and redeemed codes are in
+  503), and logs `save_failed`; the first successful write afterwards logs
+  `save_recovered`. Pairing requests and redeemed codes are in
   memory only. Each client IP may hold 3 unanswered pairing requests (256 in
   total); a fourth gets 429 until the oldest expires.
 
@@ -354,7 +362,11 @@ per-request protocol and legacy initialization. Tests:
 Events webhook profile. The single event `fleet.mail` carries only the message
 id (`{"id": ...}`), never sender, subject or body; the connector calls `read`.
 The gateway polls the bus every `FLEET_MCP_EVENT_POLL_S` seconds (default 10)
-for identities with live subscriptions and ignores FYI messages.
+for identities with live subscriptions and ignores FYI messages. Each poll uses
+that lane's bus request budget: one poll per interval per identity (6 per
+minute at the default, against the bus default of 120 per minute), shared by
+all of that identity's subscriptions. Raise the interval for lanes near their
+limit.
 
 - Callbacks must be `https` with no credentials or fragment. Hostnames are
   resolved by the gateway, every address must be public, and the connection
@@ -366,7 +378,9 @@ for identities with live subscriptions and ignores FYI messages.
   subscription, `413` stops. A restart re-notifies pending mail with the same
   `eventId`, so receivers dedupe.
 - At most 5 subscriptions per identity. TTL defaults to 24 h, clamped to
-  1 h to 7 days. A new secret is dual-signed with the old one for 10 minutes.
+  1 h to 7 days and never past the sign-in's own refresh deadline
+  (`refreshBefore` reports the granted expiry). A sign-in may verify at most 10
+  callback URLs per day (1024 overall). A new secret is dual-signed with the old one for 10 minutes.
 - A subscription belongs to the sign-in (refresh family) that created it.
   Another sign-in of the same identity gets its own subscription and cannot
   change this one. It ends when its family ends (expiry, refresh reuse or
@@ -457,7 +471,11 @@ node mcp-gateway.mjs admin enroll --lane joric-duet --peers mo
 
 1. Put the printed `digest` in that lane's `sha256` in `/etc/fleet-bus/keys.json`
    (keep its `sendTo`/`topics`/`seeOnly` policy) and restart `fleet-bus`. This
-   replaces the lane's old bus key.
+   replaces the lane's old bus key. It is the only digest the bus accepts for
+   that lane, so existing direct clients of the lane (`fleet-remote` with the
+   raw key) stop working and cannot be given the new key. Move those workflows
+   first, or enroll the connector on its own dedicated lane. Restoring the old
+   digest re-enables any surviving copies of the old key.
 2. Add the MCP URL as a custom connector and start sign-in. The page shows a
    pairing code and the connector's origin.
 3. Check the origin, then approve the code. Use `pending` to list waiting codes
