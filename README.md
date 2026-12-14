@@ -312,8 +312,11 @@ per-request protocol and legacy initialization. Tests:
   an id is never reused.
 - **Bus key**: derived in memory from the token secret and the identity id. It
   is never written to disk, logged or put in a token. Enrolling prints only its
-  SHA-256 digest for `/etc/fleet-bus/keys.json`. Enrolling therefore rotates
-  that lane's bus key, and any older copy of the key stops working.
+  SHA-256 digest for `/etc/fleet-bus/keys.json`. Enrollment alone does not
+  revoke the lane's previous bus key: the previous key keeps working until the
+  operator replaces that lane's `sha256` in `/etc/fleet-bus/keys.json` and
+  restarts `fleet-bus` (step 1 of [Connect a lane](#connect-a-lane), using the
+  bus [Rotate or revoke a key](#rotate-or-revoke-a-key) steps).
 - **Sign-in**: the connector's sign-in page shows a pairing code (`XXXX-XXXX`)
   and the connector's redirect origin. The admin approves the code on the
   server, the user presses Continue, and OAuth (PKCE S256) completes.
@@ -323,17 +326,24 @@ per-request protocol and legacy initialization. Tests:
   Reusing an old refresh token outside a 30 s retry grace ends the family.
 - **Revocation**: `admin revoke` takes effect on the next request without a
   restart. It ends tokens, refresh families and event subscriptions and stops
-  pending webhook retries.
+  pending webhook retries. If the state file cannot be written, revoke still
+  takes effect in memory but the CLI fails with
+  `revoked_in_memory_not_persisted`. A restart before storage recovers would
+  re-enable the identity, so fix the storage and run the same revoke again.
 - **Tools**: `send` refuses `all` and any lane not in the identity's `peers`
-  before calling the bus. Oversized bodies are refused before the bus. The lane
+  before calling the bus. `ack` sends a receipt to the sender, so it is refused
+  unless the sender is a peer (FYI acks only close); use `done` instead. Oversized bodies are refused before the bus. The lane
   check against the bus runs once per access token. If the bus rejects the key
   (for example after `keys.json` changed), the gateway answers 401 with
   `error="invalid_token"` so the connector signs in again.
 - **State**: `$STATE_DIRECTORY/gateway-state.json` (`/var/lib/fleet-mcp`, mode
   0600, atomic writes). It holds identities, refresh families, subscriptions
   (webhook secrets encrypted) and verified callbacks. A malformed file stops
-  startup; restore it or move it aside. Pairing requests and redeemed codes are
-  in memory only.
+  startup; restore it or move it aside. While the file cannot be written the
+  gateway issues no tokens and accepts no enrollments or subscriptions (HTTP
+  503), and logs `save_failed`. Pairing requests and redeemed codes are in
+  memory only. Each client IP may hold 3 unanswered pairing requests (256 in
+  total); a fourth gets 429 until the oldest expires.
 
 ### Events
 
@@ -363,21 +373,30 @@ message contents.
 
 fleet-mcp is a fresh install; no earlier gateway tokens need migrating.
 
-1. Run as root from the repository directory. The existence check keeps the
-   token secret on repeat installs. A repeat install or update only takes
-   effect after the explicit `daemon-reload` and `restart` below.
+1. Run as root from the repository directory. The subshell stops at the first
+   failing check or command, so nothing is installed after a failed test. The
+   existence check keeps the token secret on repeat installs. A repeat install
+   or update only takes effect after the explicit `daemon-reload` and `restart`
+   inside it.
 
    ```sh
-   node --check mcp-gateway.mjs && node test/mcp-gateway.test.mjs && node test/plugin-proofs.test.mjs
-   install -o root -g root -m 0644 mcp-gateway.mjs /opt/fleet-bus/
-   install -o root -g root -m 0644 fleet-mcp.service /etc/systemd/system/
-   install -d -o root -g root -m 0700 /etc/fleet-mcp
-   if [ ! -e /etc/fleet-mcp/token-secret ]; then
-     (umask 077 && openssl rand -out /etc/fleet-mcp/token-secret 32)
-   fi
-   chown root:root /etc/fleet-mcp/token-secret
-   chmod 0600 /etc/fleet-mcp/token-secret
-   systemctl daemon-reload && systemctl enable fleet-mcp && systemctl restart fleet-mcp
+   (
+     set -e
+     node --check mcp-gateway.mjs
+     node test/mcp-gateway.test.mjs
+     node test/plugin-proofs.test.mjs
+     install -o root -g root -m 0644 mcp-gateway.mjs /opt/fleet-bus/
+     install -o root -g root -m 0644 fleet-mcp.service /etc/systemd/system/
+     install -d -o root -g root -m 0700 /etc/fleet-mcp
+     if [ ! -e /etc/fleet-mcp/token-secret ]; then
+       (umask 077 && openssl rand -out /etc/fleet-mcp/token-secret 32)
+     fi
+     chown root:root /etc/fleet-mcp/token-secret
+     chmod 0600 /etc/fleet-mcp/token-secret
+     systemctl daemon-reload
+     systemctl enable fleet-mcp
+     systemctl restart fleet-mcp
+   )
    journalctl -u fleet-mcp -n 20 --no-pager
    ```
 
