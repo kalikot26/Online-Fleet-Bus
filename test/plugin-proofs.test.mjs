@@ -37,7 +37,7 @@ const secretFile = join(temp, 'token-secret');
 const children = new Map();
 const outputs = { gateway: '', bus: '' };
 const enrolled = [];
-const receiver = { attempts: [], unique: new Set(), verifications: 0, rejected: 0, fail: null, hold: null };
+const receiver = { arrivals: [], attempts: [], unique: new Set(), verifications: 0, rejected: 0, fail: null, hold: null };
 let proofs = 0;
 let ipCounter = 0;
 let busPort;
@@ -98,6 +98,7 @@ const startGateway = () => {
 await serve(readFileSync(${JSON.stringify(secretFile)}), ${gatewayPort}, { allowLoopbackCallbacks: true, retryDelaysMs: [0, 200, 400] });`;
   return start('gateway', ['--input-type=module', '--eval', script], {
     FLEET_BUS_UPSTREAM: `http://${host}:${busPort}`, FLEET_MCP_STATE: stateDir, FLEET_MCP_EVENT_POLL_S: '1',
+    FLEET_MCP_REFRESH_IDLE_S: '7200',
   }, /fleet-mcp listening/);
 };
 
@@ -213,6 +214,8 @@ const hook = http.createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   const raw = Buffer.concat(chunks).toString('utf8');
   const reply = (status, data = {}) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
+  // Every arrival is recorded before validation, so a proof can assert that nothing reached the receiver at all.
+  receiver.arrivals.push({ raw, headers: { ...req.headers } });
   const refused = verifySignature(req.headers, raw);
   if (refused) {
     receiver.rejected++;
@@ -245,6 +248,7 @@ const hook = http.createServer(async (req, res) => {
   reply(200);
 });
 
+const gatewayState = async () => JSON.parse(await readFile(join(stateDir, 'gateway-state.json'), 'utf8'));
 const eventsFor = (msgId) => receiver.attempts.filter((attempt) => attempt.payload.data?.id === msgId);
 const kalidotRequests = async () => (await auditLines()).filter((line) => line.lane === 'kalidot').length;
 
@@ -279,12 +283,16 @@ try {
   proof('P1 on-demand read: mo mail to kalidot-cloud is listed and read through the connector');
 
   // P2
-  const subscribed = await rpc(cloud, 'events/subscribe', { name: 'fleet.mail', arguments: {},
+  const subscribed = await rpc(cloud, 'events/subscribe', { name: 'fleet.mail', arguments: {}, ttlMs: null,
     delivery: { mode: 'webhook', url: hookUrl, secret: webhookSecret } });
   assert.equal(subscribed.status, 200);
   const subscription = (await subscribed.json()).result;
   assert.match(subscription.id, /^sub_[A-Za-z0-9_-]{32}$/);
-  assert.ok(Date.parse(subscription.refreshBefore) - Date.now() > 23 * 3600_000);
+  // ttlMs null asks for 7 days; the grant family's 2 h idle deadline caps it, and refreshBefore is the stored expiry.
+  const grantedRow = (await gatewayState()).subscriptions[subscription.id];
+  assert.equal(subscription.refreshBefore, new Date(grantedRow.expires).toISOString());
+  assert.equal(grantedRow.expires, (await gatewayState()).grants[grantedRow.fam].idleUntil);
+  assert.ok(grantedRow.expires - Date.now() < 2 * 3600_000 + 1000);
   assert.deepEqual([subscription.cursor, subscription.truncated], [null, false]);
   assert.equal(receiver.verifications, 1);
   const eventWake = async () => {
@@ -420,6 +428,9 @@ try {
   openGate();
   await until(() => eventsFor(renewHeld).some((attempt) => attempt.status === 410), '410 after renewal');
   receiver.hold = null;
+  // The kept row re-sends that message under its renewed config, with the same eventId.
+  const resent = await until(() => eventsFor(renewHeld).find((attempt) => attempt.status === 200), 'resend after renewal 410');
+  assert.equal(resent.id, eventsFor(renewHeld)[0].id);
   const afterRenew = await sent('mo', 'kalidot-cloud');
   await until(() => eventsFor(afterRenew).length, 'event after renewal 410');
   for (const msgId of [held, afterGone, renewHeld, afterRenew]) await call(cloud, 'done', { id: msgId });
@@ -448,6 +459,24 @@ try {
   assert.ok(eventsFor(afterFamilyEnd).every((attempt) => attempt.headers['x-mcp-subscription-id'] === subscription.id));
   await call(cloud, 'done', { id: afterFamilyEnd });
 
+  // Verified callbacks are bounded per family (10) and end with the family.
+  const cloudC = await signIn(cloudEnroll.identity);
+  const pathTarget = (i) => ({ name: 'fleet.mail', arguments: {}, delivery: { mode: 'webhook', url: `${hookUrl}/v${i}` } });
+  for (let i = 0; i < 10; i++) {
+    const result = (await (await rpc(cloudC, 'events/subscribe', { ...pathTarget(i),
+      delivery: { ...pathTarget(i).delivery, secret: webhookSecret } })).json()).result;
+    assert.ok(result.id);
+    assert.deepEqual((await (await rpc(cloudC, 'events/unsubscribe', pathTarget(i))).json()).result, {});
+  }
+  const overCap = await (await rpc(cloudC, 'events/subscribe', { ...pathTarget(10),
+    delivery: { ...pathTarget(10).delivery, secret: webhookSecret } })).json();
+  assert.deepEqual(overCap.error, { code: -32025, message: 'Resource exhausted', data: { limit: 'verifications', max: 10 } });
+  const verifiedBefore = Object.keys((await gatewayState()).verified).length;
+  const c1 = await (await refresh(cloudC)).json();
+  await (await refresh({ ...cloudC, ...c1 })).json();
+  assert.equal((await refresh(cloudC)).status, 400);
+  assert.equal(Object.keys((await gatewayState()).verified).length, verifiedBefore - 10);
+
   // A row whose secret cannot be opened is never delivered unsigned.
   await stop('gateway');
   const saved = await readState();
@@ -458,7 +487,7 @@ try {
   const unsigned = await sent('mo', 'kalidot-cloud');
   await until(() => outputs.gateway.includes('"reason":"no_key"'), 'no_key outcome');
   await sleep(1500);
-  assert.equal(eventsFor(unsigned).length, 0);
+  assert.equal(receiver.arrivals.some((arrival) => arrival.raw.includes(unsigned)), false);
   await stop('gateway');
   saved.subscriptions[subscription.id].secret = goodSecret;
   await writeFile(join(stateDir, 'gateway-state.json'), JSON.stringify(saved));
