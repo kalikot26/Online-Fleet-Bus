@@ -286,3 +286,106 @@ closed without acting on them and the restored policies are verified.
 4. Remove `/opt/fleet-bus`, `/etc/fleet-bus`, and `/var/lib/private/fleet-bus`.
    Removing the last directory permanently deletes messages and audit files.
    John owns DNS record removal.
+
+
+## MCP gateway (Duet connector)
+
+Duet connects to `https://fleet.asrielchase.online/fleet-mcp/mcp` and signs in
+with a Fleet Bus lane key. The gateway exposes `whoami`, `lanes`, `poll`, `read`,
+`send`, `ack` and `done`. It checks the lane with the bus before each tool call
+and uses that lane's key for the requested action. The identity check counts
+toward the bus request limit. The bus continues to enforce inbox access, rate
+limits and secret refusal.
+
+`mcp-gateway.mjs` runs on Node 22 and listens on loopback port `14631`.
+`fleet-mcp.service` runs it under systemd and `nginx-fleet-mcp.location.conf`
+exposes the connector and the exact OAuth discovery routes. The endpoint uses
+Streamable HTTP with JSON replies. It supports the 2026-07-28 per-request
+protocol and legacy initialization for Duet. The integration test uses a fake
+loopback bus and runs with `node test/mcp-gateway.test.mjs`.
+
+### Install for MAIN-A
+
+1. Provision the `joric-duet` participant on the bus and give its lane key to
+   the connector owner privately. Follow the Fleet Bus key instructions above.
+   The gateway allowlist defaults to `joric-duet`. Set `FLEET_MCP_LANES` to a
+   comma-separated list in a systemd drop-in if more lanes are approved.
+2. Run these commands in a root shell from the directory containing the gateway
+   files. The unit uses the same Node 22 binary as the bus. Generate the secret
+   on this server. The existence check preserves it on repeat installs.
+
+   ```sh
+   install -o root -g root -m 0644 mcp-gateway.mjs /opt/fleet-bus/
+   install -o root -g root -m 0644 fleet-mcp.service /etc/systemd/system/
+   install -d -o root -g root -m 0700 /etc/fleet-mcp
+   if [ ! -e /etc/fleet-mcp/token-secret ]; then
+     (umask 077 && openssl rand -out /etc/fleet-mcp/token-secret 32)
+   fi
+   chown root:root /etc/fleet-mcp/token-secret
+   chmod 0600 /etc/fleet-mcp/token-secret
+   systemctl daemon-reload && systemctl enable --now fleet-mcp
+   journalctl -u fleet-mcp -n 20 --no-pager
+   ```
+
+3. Install the nginx snippet.
+
+   ```sh
+   install -o root -g root -m 0644 nginx-fleet-mcp.location.conf /etc/nginx/snippets/
+   ```
+
+   Add the rate zone beside the existing bus zone in the installed vhost,
+   outside the `server` blocks so it is in the `http` context.
+
+   ```nginx
+   limit_req_zone $http_cf_connecting_ip zone=fleet_mcp:1m rate=10r/s;
+   ```
+
+   Add this line inside the existing HTTPS `server` block. Keep its Cloudflare
+   allowlist and the UFW Cloudflare-only ingress in place. The gateway trusts
+   the client IP supplied by that proxy and limits sign-in and token requests
+   to ten each per IP per minute.
+
+   ```nginx
+   include /etc/nginx/snippets/nginx-fleet-mcp.location.conf;
+   ```
+
+   Run `nginx -t && systemctl reload nginx`. If you change `FLEET_MCP_PORT`,
+   set the same port in the snippet. `FLEET_BUS_UPSTREAM` defaults to
+   `http://127.0.0.1:14630` and accepts a loopback HTTP origin.
+4. Check discovery and the unauthenticated challenge from the public side.
+
+   ```sh
+   curl -fsS https://fleet.asrielchase.online/.well-known/oauth-authorization-server
+   curl -fsS https://fleet.asrielchase.online/.well-known/oauth-protected-resource/fleet-mcp/mcp
+   curl -si -X POST https://fleet.asrielchase.online/fleet-mcp/mcp
+   ```
+
+   The discovery documents should identify the public issuer and MCP resource.
+   The last request should return `401` and a `WWW-Authenticate` bearer
+   challenge with a `resource_metadata` URL. Add the MCP URL to Duet as a custom
+   connector, sign in privately and call `whoami`. Check that it returns the
+   intended lane and that the journal records the action and status.
+
+### Expiry and revocation
+
+Authorization codes expire after 60 seconds and are single use. The gateway
+keeps only expiring fingerprints of redeemed codes in memory, and restarting
+invalidates outstanding codes. Access tokens expire after one hour by default.
+Set `FLEET_MCP_ACCESS_TTL_S` to a value from 1 to 86400 seconds to change this.
+Duet signs in again when its token expires.
+
+To revoke all gateway access tokens and client registrations, rotate the
+credential and restart. Run as root and confirm the service starts before
+reconnecting Duet. Duet must register again and sign in after rotation.
+
+```sh
+(umask 077 && openssl rand -out /etc/fleet-mcp/token-secret.new 32) &&
+  chown root:root /etc/fleet-mcp/token-secret.new &&
+  chmod 0600 /etc/fleet-mcp/token-secret.new &&
+  mv -f /etc/fleet-mcp/token-secret.new /etc/fleet-mcp/token-secret &&
+  systemctl restart fleet-mcp
+```
+
+To remove a single lane's access, remove it from the allowlist and restart the
+gateway, or revoke its key on the Fleet Bus. The gateway journal records time,
+lane, action and status. It omits secrets and message contents.
