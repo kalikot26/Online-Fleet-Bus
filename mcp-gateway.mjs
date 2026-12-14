@@ -44,7 +44,6 @@ const MAX_CALLBACK_URL = 2048;
 const MAX_CALLBACK_BODY = 256 * 1024;
 const CALLBACK_TIMEOUT = 10_000;
 const SECRET_OVERLAP = 10 * MINUTE;
-const SEALED_SECRET_TTL = 365 * DAY;
 const RETRY_DELAYS = [0, 5_000, 30_000, 120_000, 480_000];
 const LANE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MESSAGE_ID = /^\d{15}-[a-f0-9]{8}$/;
@@ -248,7 +247,7 @@ function credentials(secret) {
       } catch { return null; }
     },
     laneKey: (identity) => 'fbk_' + Buffer.from(derive(secret, `lane-key/${identity}`)).toString('base64url'),
-    subscriptionId: (identity, url) => tag('subscription', 'sub_', JSON.stringify([identity, url, EVENT, {}])),
+    subscriptionId: (family, url) => tag('subscription', 'sub_', JSON.stringify([family, url, EVENT, {}])),
     eventId: (subscription, message) => tag('event', 'evt_', `${subscription}\n${message}`),
   };
 }
@@ -262,7 +261,8 @@ function validState(data) {
       item.peers.every((lane) => matches(LANE, lane)) && typeof item.enabled === 'boolean' && int(item.gen) && text(item.created)) &&
     all(data.grants, (item) => text(item.identity) && int(item.gen) && text(item.client) && int(item.n) &&
       int(item.rotatedAt) && int(item.idleUntil) && int(item.notAfter)) &&
-    all(data.subscriptions, (item) => text(item.identity) && int(item.gen) && text(item.url) && item.name === EVENT &&
+    all(data.subscriptions, (item) => text(item.identity) && int(item.gen) && text(item.fam) && text(item.rid) && int(item.rev) &&
+      text(item.url) && item.name === EVENT &&
       text(item.secret) && int(item.expires) &&
       (item.previous === null || (object(item.previous) && text(item.previous.secret) && int(item.previous.until)))) &&
     object(data.verified) && Object.values(data.verified).every(int);
@@ -503,6 +503,22 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
       now < family.idleUntil && now < family.notAfter ? identity : null;
   };
   const liveSubscriptions = (id, now) => Object.values(state.subscriptions).filter((sub) => sub.identity === id && sub.expires > now).length;
+  // A subscription belongs to one grant family and lives only while that family and its identity do.
+  const liveRow = (sub, now = Date.now()) => {
+    const family = sub && own(state.grants, sub.fam);
+    return Boolean(family && sub.expires > now && enabled(sub.identity, sub.gen) && family.identity === sub.identity &&
+      now < family.idleUntil && now < family.notAfter);
+  };
+  const dropSubscriptions = (keep) => {
+    let dropped = 0;
+    for (const [subscription, sub] of Object.entries(state.subscriptions)) {
+      if (keep(sub)) continue;
+      delete state.subscriptions[subscription];
+      notified.delete(sub.rid);
+      dropped++;
+    }
+    return dropped;
+  };
   const abortFor = (id) => {
     if (!aborts.has(id)) aborts.set(id, new AbortController());
     return aborts.get(id).signal;
@@ -520,11 +536,10 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     for (const [fam, grant] of Object.entries(state.grants)) {
       if (grant.idleUntil <= now || grant.notAfter <= now) changed = delete state.grants[fam];
     }
-    for (const [id, sub] of Object.entries(state.subscriptions)) {
-      if (sub.expires <= now) changed = delete state.subscriptions[id];
-    }
+    if (dropSubscriptions((sub) => liveRow(sub, now))) changed = true;
     for (const [key, until] of Object.entries(state.verified)) if (until <= now) changed = delete state.verified[key];
-    for (const id of notified.keys()) if (!Object.hasOwn(state.subscriptions, id)) notified.delete(id);
+    const rids = new Set(Object.values(state.subscriptions).map((sub) => sub.rid));
+    for (const rid of notified.keys()) if (!rids.has(rid)) notified.delete(rid);
     if (changed || dirty) persistLater();
   }
 
@@ -544,11 +559,8 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     identity.enabled = false;
     identity.gen++;
     let grants = 0;
-    let subscriptions = 0;
     for (const [fam, grant] of Object.entries(state.grants)) if (grant.identity === id) grants += delete state.grants[fam];
-    for (const [sub, entry] of Object.entries(state.subscriptions)) {
-      if (entry.identity === id) subscriptions += delete state.subscriptions[sub];
-    }
+    const subscriptions = dropSubscriptions((sub) => sub.identity !== id);
     for (const [hash, entry] of verifiedTokens) if (entry.identity === id) verifiedTokens.delete(hash);
     aborts.get(id)?.abort();
     aborts.delete(id);
@@ -631,19 +643,30 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     }
   }
 
+  // Returns true when a delivery of this message is scheduled or already in flight for this exact row (rid).
   function deliver(subscription, message) {
+    const row = own(state.subscriptions, subscription);
+    if (!liveRow(row)) return false;
+    const { rid, identity: id } = row;
+    const flight = `${rid}\n${message.id}`;
+    if (inflight.has(flight)) return true;
+    inflight.add(flight);
+    // The public eventId stays deterministic so receivers dedupe retries and post-restart re-notifications.
     const eventId = tokens.eventId(subscription, message.id);
-    if (inflight.has(eventId)) return;
-    inflight.add(eventId);
-    const { identity: id, gen } = state.subscriptions[subscription];
     const body = JSON.stringify({ eventId, name: EVENT, timestamp: message.ts, data: { id: message.id }, cursor: null });
     let attempt = 0;
     const attemptDelivery = async () => {
       const sub = own(state.subscriptions, subscription);
       const now = Date.now();
-      if (!sub || sub.expires <= now || sub.gen !== gen || !enabled(id, gen)) return true;
+      // A re-created row (new rid) never inherits this retry or lends it its keys.
+      if (sub?.rid !== rid || !liveRow(sub, now)) return true;
+      const { rev } = sub;
       const keys = [sub.secret, ...(sub.previous && sub.previous.until > now ? [sub.previous.secret] : [])]
         .map((sealed) => webhookKey(tokens.open('state', sealed)?.secret)).filter(Boolean);
+      if (!keys.length) {
+        log({ action: 'event', identity: id, reason: 'no_key', attempt });
+        return true;
+      }
       attempt++;
       const timeout = AbortSignal.timeout(CALLBACK_TIMEOUT);
       let outcome;
@@ -653,14 +676,15 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         });
         outcome = { status };
       } catch (error) {
-        outcome = { reason: enabled(id, gen) ? failureReason(error, timeout.aborted) : 'revoked' };
+        outcome = { reason: liveRow(own(state.subscriptions, subscription)) ? failureReason(error, timeout.aborted) : 'revoked' };
       }
       log({ action: 'event', identity: id, ...outcome, attempt });
       const { status } = outcome;
-      // Only the record this attempt delivered for; a re-created subscription under the same id stays.
-      if (status === 410 && state.subscriptions[subscription] === sub) {
+      // Only the row instance and revision this attempt used; a renewal or re-creation in between keeps the row.
+      const after = own(state.subscriptions, subscription);
+      if (status === 410 && after?.rid === rid && after.rev === rev) {
         delete state.subscriptions[subscription];
-        notified.delete(subscription);
+        notified.delete(rid);
         persistLater();
       }
       return (status >= 200 && status < 300) || status === 410 || status === 413 || attempt >= retryDelays.length;
@@ -668,10 +692,11 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     const run = async () => {
       let finished = true;
       try { finished = await attemptDelivery(); } catch { log({ action: 'event', identity: id, reason: 'internal', attempt }); }
-      if (finished) inflight.delete(eventId);
+      if (finished) inflight.delete(flight);
       else setTimeout(run, retryDelays[attempt]).unref();
     };
     setTimeout(run, retryDelays[0]).unref();
+    return true;
   }
 
   let ticking = false;
@@ -679,28 +704,17 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
     if (ticking) return;
     ticking = true;
     try {
-      const now = Date.now();
+      // Rows whose family, identity or lifetime has ended are dropped before polling.
+      if (dropSubscriptions((sub) => liveRow(sub))) persistLater();
       const byIdentity = new Map();
       for (const [subscription, sub] of Object.entries(state.subscriptions)) {
-        if (sub.expires <= now) continue;
         if (!byIdentity.has(sub.identity)) byIdentity.set(sub.identity, []);
         byIdentity.get(sub.identity).push(subscription);
       }
       // Rows are re-read after every await, and one identity's failure never ends the pass for the others.
       for (const [id, subscriptions] of byIdentity) {
         try {
-          const identity = own(state.identities, id);
-          const live = (gen) => subscriptions.filter((subscription) => {
-            const sub = own(state.subscriptions, subscription);
-            return sub && sub.gen === gen && sub.expires > Date.now();
-          });
-          if (!identity?.enabled) {
-            for (const subscription of subscriptions) delete state.subscriptions[subscription];
-            persistLater();
-            continue;
-          }
-          const { gen, lane } = identity;
-          if (!live(gen).length) continue;
+          const { gen, lane } = state.identities[id];
           const bus = await busRequest(upstream, 'poll', tokens.laneKey(id), HOST);
           if (!bus.data || !enabled(id, gen)) continue;
           if (bus.data.lane !== lane || !Array.isArray(bus.data.messages)) {
@@ -708,10 +722,14 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
             continue;
           }
           const messages = bus.data.messages.filter((msg) => object(msg) && msg.type !== 'fyi' && matches(MESSAGE_ID, msg.id));
-          for (const subscription of live(gen)) {
-            const seen = notified.get(subscription) ?? new Set();
-            for (const msg of messages) if (!seen.has(msg.id)) deliver(subscription, msg);
-            notified.set(subscription, new Set(messages.map((msg) => msg.id)));
+          for (const subscription of subscriptions) {
+            const row = own(state.subscriptions, subscription);
+            if (!liveRow(row)) continue;
+            const seen = notified.get(row.rid) ?? new Set();
+            // Seen only once a delivery for this row is actually scheduled or in flight.
+            const next = new Set();
+            for (const msg of messages) if (seen.has(msg.id) || deliver(subscription, msg)) next.add(msg.id);
+            notified.set(row.rid, next);
           }
         } catch {
           log({ action: 'event', identity: id, reason: 'internal' });
@@ -872,11 +890,17 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
           if (!identity || grant.client !== client || now >= grant.idleUntil || now >= grant.notAfter) return fail(400, 'invalid_grant');
           Object.assign(audit, { lane: identity.lane, identity: grant.identity });
           if (token.n === grant.n) {
+            const before = { n: grant.n, rotatedAt: grant.rotatedAt, idleUntil: grant.idleUntil };
             Object.assign(grant, { n: grant.n + 1, rotatedAt: now, idleUntil: Math.min(now + idle, grant.notAfter) });
-            persist();
+            try { persist(); } catch (error) {
+              // Nothing was issued, so the presented token must stay current rather than look like a replay later.
+              Object.assign(grant, before);
+              throw error;
+            }
           } else if (token.n !== grant.n - 1 || now - grant.rotatedAt >= REFRESH_GRACE) {
-            // A stale refresh token means two holders; end the whole family.
+            // A stale refresh token means two holders; end the whole family and its subscriptions.
             delete state.grants[token.fam];
+            dropSubscriptions((sub) => sub.fam !== token.fam);
             persist();
             return fail(400, 'invalid_grant');
           }
@@ -979,23 +1003,25 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (name !== EVENT) return invalid({ kind: 'event' });
         if ((eventArgs !== undefined && !(object(eventArgs) && !Object.keys(eventArgs).length)) || !object(delivery) ||
             delivery.mode !== 'webhook' || typeof delivery.url !== 'string' || delivery.url.length > MAX_CALLBACK_URL) return invalid();
-        const subscription = tokens.subscriptionId(access.sub, delivery.url);
+        // The principal is the grant family: another approval or connector of this identity gets its own row.
+        const subscription = tokens.subscriptionId(access.fam, delivery.url);
         if (rpc.method === 'events/unsubscribe') {
-          if (Object.hasOwn(state.subscriptions, subscription)) {
+          const row = own(state.subscriptions, subscription);
+          if (row) {
             delete state.subscriptions[subscription];
-            notified.delete(subscription);
-            persist();
+            notified.delete(row.rid);
           }
+          if (row || dirty) persist();
           return result({});
         }
         if (!callbackUrl(delivery.url, allowLoopback) || !webhookKey(delivery.secret) ||
             !(ttlMs === undefined || ttlMs === null || (Number.isSafeInteger(ttlMs) && ttlMs >= 0))) return invalid();
         // Renewing a live subscription is an update; an expired one being renewed counts as new.
-        const full = () => !(own(state.subscriptions, subscription)?.expires > Date.now()) &&
+        const full = () => !liveRow(own(state.subscriptions, subscription)) &&
           liveSubscriptions(access.sub, Date.now()) >= MAX_SUBSCRIPTIONS;
         const exhausted = () => rpcError(clientError, -32025, 'Resource exhausted', { limit: 'subscriptions', max: MAX_SUBSCRIPTIONS });
         if (full()) return exhausted();
-        const cacheKey = digest64(`${access.sub}\n${delivery.url}`);
+        const cacheKey = digest64(`${access.fam}\n${delivery.url}`);
         if (!(own(state.verified, cacheKey) > Date.now())) {
           const reason = await verifyCallback(delivery.url, delivery.secret, subscription);
           if (reason) return rpcError(clientError, -32015, 'Callback endpoint error', { reason });
@@ -1006,22 +1032,26 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (full()) return exhausted();
         const now = Date.now();
         const expires = now + (ttlMs === undefined ? DAY : ttlMs === null ? 7 * DAY : Math.min(7 * DAY, Math.max(HOUR, ttlMs)));
-        const sealed = tokens.seal('state', { secret: delivery.secret }, SEALED_SECRET_TTL);
-        const existing = own(state.subscriptions, subscription);
+        // Sealed for the subscription lifetime plus the rotation overlap, resealed on every subscribe or renew.
+        const seal = (secret) => tokens.seal('state', { secret }, expires - now + SECRET_OVERLAP);
+        const prior = own(state.subscriptions, subscription);
+        const existing = liveRow(prior, now) ? prior : null;
         const before = existing && { ...existing };
         if (!existing) {
-          state.subscriptions[subscription] = { identity: access.sub, gen: access.gen, url: delivery.url, name: EVENT,
-            secret: sealed, previous: null, expires };
+          state.subscriptions[subscription] = { identity: access.sub, gen: access.gen, fam: access.fam,
+            rid: randomBytes(16).toString('base64url'), rev: 1, url: delivery.url, name: EVENT,
+            secret: seal(delivery.secret), previous: null, expires };
         } else {
-          if (tokens.open('state', existing.secret)?.secret !== delivery.secret) {
-            existing.previous = { secret: existing.secret, until: now + SECRET_OVERLAP };
-            existing.secret = sealed;
+          const old = tokens.open('state', existing.secret)?.secret;
+          if (old !== delivery.secret) {
+            existing.previous = old ? { secret: tokens.seal('state', { secret: old }, SECRET_OVERLAP), until: now + SECRET_OVERLAP } : null;
           }
-          existing.expires = expires;
+          Object.assign(existing, { secret: seal(delivery.secret), expires, rev: existing.rev + 1 });
         }
         try { persist(); } catch (error) {
           // Not accepted, so not delivered to either.
           if (existing) Object.assign(existing, before);
+          else if (prior) state.subscriptions[subscription] = prior;
           else delete state.subscriptions[subscription];
           throw error;
         }
@@ -1068,6 +1098,7 @@ export async function serve(secret = loadSecret(), port = setting('FLEET_MCP_POR
         if (message?.type !== 'fyi' && !identity.peers.includes(message?.from)) {
           return result(toolResult({ status: 403, error: 'recipient not allowed for this lane' }, true));
         }
+        if (res.destroyed) return;
         if (!current(access)) return unauthorized(true);
       }
       const bus = await busRequest(upstream, tool.name, key, ip, args);

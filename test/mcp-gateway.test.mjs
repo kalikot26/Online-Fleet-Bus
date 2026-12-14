@@ -545,11 +545,20 @@ try {
   // Revoke while a tool call waits on the bus lane check: the call must not reach the bus afterwards.
   whoamiGate.promise = new Promise((resolve) => { whoamiGate.release = resolve; });
   const inFlight = tool(beforeRevoke.access_token, 'send', args);
-  while (!whoamiGate.waiting) await sleep(10);
+  const settled = inFlight.then(() => true, () => true);
+  // Bounded: stop waiting if the call settles or 5 s pass, and always open the gate.
+  for (const deadline = Date.now() + 5000; !whoamiGate.waiting && Date.now() < deadline;) {
+    if (await Promise.race([settled, sleep(10).then(() => false)])) break;
+  }
+  let revoked;
   const sendsBeforeRevoke = seen.filter((entry) => entry.path.endsWith('/send')).length;
-  const revoked = await (await expect(admin('revoke', { identity: duet.identity }), 200)).json();
-  whoamiGate.promise = null;
-  whoamiGate.release();
+  try {
+    assert.ok(whoamiGate.waiting, 'the tool call never reached the bus lane check');
+    revoked = await (await expect(admin('revoke', { identity: duet.identity }), 200)).json();
+  } finally {
+    whoamiGate.promise = null;
+    whoamiGate.release();
+  }
   const cut = await expect(inFlight, 401);
   assert.equal(cut.headers.get('www-authenticate'), `${challengeHeader}, error="invalid_token"`);
   assert.equal(seen.filter((entry) => entry.path.endsWith('/send')).length, sendsBeforeRevoke);
@@ -575,15 +584,24 @@ try {
 
   // Storage outage: nothing is issued or accepted until state is durable, and revoke containment stays.
   const blocker = join(stateDir, 'gateway-state.json.tmp');
+  const readState = async () => JSON.parse(await readFile(join(stateDir, 'gateway-state.json'), 'utf8'));
+  const familiesBefore = Object.keys((await readState()).grants);
   const durable = await credentialFor(clientId, duet2.identity);
+  const durableFamily = Object.keys((await readState()).grants).find((fam) => !familiesBefore.includes(fam));
+  const unsubscribeNothing = () => rpc(durable.access_token, 'events/unsubscribe',
+    { name: 'fleet.mail', arguments: {}, delivery: { mode: 'webhook', url: 'https://hooks.example/none' } });
   const outageCode = await signIn(clientId, duet2.identity);
   await mkdir(blocker);
   assert.deepEqual(await (await expect(admin('enroll', { lane: 'outage-lane', peers: ['mo'] }), 503)).json(), { error: 'temporarily_unavailable' });
   await expect(exchange(clientId, outageCode), 503);
+  await expect(unsubscribeNothing(), 503);
   await expect(refresh(clientId, durable.refresh_token), 503);
   await expect(refresh(clientId, durable.refresh_token), 503);
   await rm(blocker, { recursive: true });
   const recovered = await (await expect(exchange(clientId, outageCode), 200)).json();
+  // The failed rotations were rolled back, so the flushed family still expects the presented token.
+  assert.equal((await readState()).grants[durableFamily].n, 0);
+  assert.deepEqual(await rpcResult(unsubscribeNothing()), {});
   await expect(rpc(recovered.access_token, 'ping'), 200);
   await expect(refresh(clientId, durable.refresh_token), 200);
   assert.equal((await (await expect(admin('list'), 200)).json()).identities.some((entry) => entry.lane === 'outage-lane'), false);
@@ -665,6 +683,8 @@ try {
   assert.ok(audits.every((audit) => Number.isFinite(Date.parse(audit.ts)) && typeof audit.action === 'string' && Number.isInteger(audit.status)));
   pass('one sanitized audit entry per request');
 } finally {
+  whoamiGate.promise = null;
+  whoamiGate.release?.();
   await stopGateway();
   await new Promise((resolve) => bus.close(resolve));
   await rm(stateDir, { recursive: true, force: true });
