@@ -117,8 +117,13 @@ async function startGateway(ttl = 60, value = 42) {
   });
 }
 
+const auditLines = () => stdout.split(/\r?\n/).slice(0, -1).filter((line) => line.startsWith('{')).map(JSON.parse)
+  .filter((audit) => audit.action !== 'event');
+
 async function stopGateway() {
   if (!child) return;
+  // The gateway logs on response 'close', which can trail the client's response; let it land before killing.
+  for (const deadline = Date.now() + 3000; auditLines().length < requests && Date.now() < deadline;) await sleep(20);
   child.kill();
   await closed;
   child = undefined;
@@ -563,7 +568,7 @@ try {
   }
   assert.equal(stdout.includes('fbk_') || stderr.includes('fbk_'), false);
   assert.equal(stderr, '');
-  const audits = stdout.split(/\r?\n/).filter((line) => line.startsWith('{')).map(JSON.parse);
+  const audits = auditLines();
   assert.equal(audits.length, requests);
   assert.ok(audits.some((audit) => audit.lane === 'joric-duet' && audit.identity === duet.identity && audit.action === 'send' && audit.status === 200));
   assert.ok(audits.some((audit) => audit.action === 'admin:enroll' && audit.status === 201));
