@@ -175,6 +175,53 @@ async function jsonBody(req, audit) {
   return value;
 }
 
+// Fires one lane's claude.ai routine (its API trigger) when work lands for that lane. The token is
+// the systemd credential fleet-bus.wake-token; without it nothing is called. The call carries only
+// the message id, and the log only the HTTP status.
+const WAKE_DELAY = 5000; // messages this close together make one call
+const WAKE_GAP = 2 * MINUTE; // a routine accepts at most 30 fires per hour
+
+function wakeHook(credentials) {
+  const lane = process.env.FLEET_BUS_WAKE_LANE;
+  const url = process.env.FLEET_BUS_WAKE_URL;
+  if (!lane) return () => {};
+  let token;
+  try {
+    if (credentials) token = readFileSync(join(credentials, 'fleet-bus.wake-token'), 'utf8').trim();
+  } catch { /* fails closed below */ }
+  const configured = matches(/^https?:\/\/\S+$/, url) && matches(/^[\x21-\x7e]{20,1000}$/, token);
+  console.log(`fleet-bus wake: ${lane} trigger ${configured ? 'configured' : 'not configured'}`);
+  let last = -Infinity;
+  let hold = 0;
+  let timer;
+  let latest;
+  async function fire() {
+    timer = undefined;
+    last = Date.now();
+    if (!configured) return console.log('fleet-bus wake: trigger not configured');
+    try {
+      const response = await fetch(url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
+        headers: { Authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: latest }),
+      });
+      await response.body?.cancel();
+      if (response.status === 429) hold = Date.now() + Math.min(3600, Number(response.headers.get('retry-after')) || 600) * 1000;
+      console.log(`fleet-bus wake: status ${response.status}`);
+    } catch (error) {
+      console.error(`fleet-bus wake: failed (${error.name})`);
+    }
+  }
+  return (msg) => {
+    if (msg.to !== lane || msg.type === 'fyi' || msg.type === 'ack') return;
+    latest = msg.id;
+    if (timer) return;
+    const now = Date.now();
+    timer = setTimeout(fire, Math.max(WAKE_DELAY, last + WAKE_GAP - now, hold - now));
+    timer.unref();
+  };
+}
+
 async function serve() {
   const port = setting('FLEET_BUS_PORT', 14630, 65535);
   const sendLimit = setting('FLEET_BUS_SEND_PER_MIN', 20);
@@ -184,6 +231,7 @@ async function serve() {
   if (!dir) throw new Error('set STATE_DIRECTORY or FLEET_BUS_DATA');
   const credentials = process.env.CREDENTIALS_DIRECTORY;
   const participants = loadParticipants(credentials ? join(credentials, 'keys.json') : process.env.FLEET_BUS_KEYS_FILE);
+  const wake = wakeHook(credentials);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   const messages = new Map();
@@ -342,6 +390,7 @@ async function serve() {
     for (const event of events) apply(event, day);
     for (const { msg } of events) {
       if (msg && msg.type !== 'fyi') waiters.get(msg.to)?.();
+      if (msg) wake(msg);
     }
   }
 

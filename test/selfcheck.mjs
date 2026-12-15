@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -26,6 +27,7 @@ let checks = 0;
 let child;
 let closed;
 let base;
+let stdout = '';
 
 function pass(description) {
   console.log(`ok ${++checks} - ${description}`);
@@ -92,7 +94,7 @@ async function start(env) {
     const timeout = setTimeout(() => reject(new Error('server startup timed out')), 8000);
     child.on('error', (error) => { clearTimeout(timeout); reject(error); });
     closed.then((code) => { clearTimeout(timeout); reject(new Error(`server exited (${code})\n${stderr}`)); });
-    let stdout = '';
+    stdout = '';
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
       const startup = /fleet-bus listening on 127\.0\.0\.1:\d+ \(\d+ participants, (\d+) messages loaded\)/.exec(stdout);
@@ -535,6 +537,50 @@ try {
   const requestLimited = await expectStatus(api('whoami', { lane: 'mo' }), 429);
   assert.ok(Number(requestLimited.headers.get('Retry-After')) > 0);
   pass('expiry, 500-message inbox cap, atomic broadcast admission and request rate limit');
+
+  const fires = [];
+  const routine = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      fires.push({ auth: req.headers.authorization, version: req.headers['anthropic-version'], body: JSON.parse(raw) });
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"type":"routine_fire"}');
+    });
+  });
+  await new Promise((resolve) => routine.listen(0, '127.0.0.1', resolve));
+  const creds = join(temp, 'creds');
+  await mkdir(creds);
+  await writeFile(join(creds, 'keys.json'), await readFile(keysFile));
+  const wakeToken = `sk-ant-oat01-${randomBytes(24).toString('base64url')}`;
+  const wakeEnv = {
+    ...env, CREDENTIALS_DIRECTORY: creds, FLEET_BUS_WAKE_LANE: 'kalidot',
+    FLEET_BUS_WAKE_URL: `http://127.0.0.1:${routine.address().port}/v1/claude_code/routines/trig_test/fire`,
+  };
+  const burst = async () => {
+    const ids = [];
+    for (const fields of [{}, { type: 'fyi' }, { type: 'ack' }, {}]) {
+      ids.push((await expectStatus(send('mo', { to: 'kalidot', ...fields }), 200)).data.ids[0]);
+    }
+    await expectStatus(send('mo', { to: 'outside' }), 200);
+    await sleep(6500);
+    return ids;
+  };
+  await stop();
+  await start(wakeEnv);
+  assert.match(stdout, /fleet-bus wake: kalidot trigger not configured/);
+  await burst();
+  assert.equal(fires.length, 0);
+  assert.match(stdout, /fleet-bus wake: trigger not configured\n/);
+  await stop();
+  await writeFile(join(creds, 'fleet-bus.wake-token'), wakeToken + '\n', { mode: 0o600 });
+  await start(wakeEnv);
+  assert.match(stdout, /fleet-bus wake: kalidot trigger configured/);
+  const ids = await burst();
+  routine.close();
+  assert.deepEqual(fires, [{ auth: `Bearer ${wakeToken}`, version: '2023-06-01', body: { text: ids[3] } }]);
+  assert.match(stdout, /fleet-bus wake: status 200\n/);
+  assert.ok(!stdout.includes(wakeToken) && !stdout.includes(markerSubject) && !stdout.includes('trig_test'));
+  pass('wake hook: fails closed without a token, one call per burst for its lane, message id only, status-only log');
   console.log(`selfcheck: all ${checks} checks passed`);
 } finally {
   await stop();

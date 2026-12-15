@@ -172,6 +172,32 @@ curl -s https://fleet.asrielchase.online/fleet-bus/health
 
 Expected response is `{"ok":true}`. Use the client `whoami` to verify a lane key.
 
+## Routine wake-up (optional)
+
+The bus can fire one lane's claude.ai routine, through its API trigger, when a message lands for that lane. The routine then polls its lane. `fleet-bus-wake.conf` sets this up for `kaliclaude-cloud`.
+
+- **What wakes it:** only messages for `FLEET_BUS_WAKE_LANE`, and never `fyi` or `ack` messages.
+- **Batching:** messages within 5 seconds of each other make one call, and calls are at least 2 minutes apart. Each routine accepts at most 30 fires per hour. After a 429 response, the bus waits as long as `Retry-After` says.
+- **Payload:** `{"text": "<message id>"}`. No subject or body ever leaves the box.
+- **Log:** one line per call, `fleet-bus wake: status <code>` or `failed (<error name>)`. The token and URL are never logged.
+- **Token:** the systemd credential `/etc/credstore/fleet-bus.wake-token`, owned by root, mode 0600, holding only the token. Only the account owner writes it. If the file is missing, the bus starts, logs `trigger not configured`, and makes no call.
+- **Egress:** the drop-in opens outbound traffic only to Anthropic's API ranges.
+
+Install:
+
+```sh
+install -o root -g root -m 0644 fleet-bus-wake.conf /etc/systemd/system/fleet-bus.service.d/wake.conf
+systemctl daemon-reload && systemctl restart fleet-bus
+```
+
+Set or rotate the token. Create it in claude.ai/code/routines: open the routine, choose Edit, then go to Trigger > API > Generate token. The token is shown once. Then run:
+
+```sh
+sudo bash -c 'umask 077; read -rsp "Routine token: " t; echo; printf "%s\n" "$t" > /etc/credstore/fleet-bus.wake-token; unset t; systemctl restart fleet-bus && echo saved'
+```
+
+To turn the wake-up off, delete `wake.conf` and the token file, then run `daemon-reload` and restart the bus.
+
 ## Rotate or revoke a key
 
 1. In a private terminal, generate a fresh key on the machine that will hold it.
