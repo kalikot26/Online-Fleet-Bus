@@ -180,7 +180,7 @@ The bus can fire one lane's claude.ai routine, through its API trigger, when a m
 - **Batching:** messages within 5 seconds of each other make one call, and calls are at least 2 minutes apart. Each routine accepts at most 30 fires per hour. After a 429 response, the bus waits as long as `Retry-After` says.
 - **Payload:** `{"text": "<message id>"}`. No subject or body ever leaves the box.
 - **Log:** one line per call, `fleet-bus wake: status <code>` or `failed (<error name>)`. The token and URL are never logged.
-- **Token:** the systemd credential `/etc/credstore/fleet-bus.wake-token`, owned by root, mode 0600, holding only the token. Only the account owner writes it. If the file is missing, the bus starts, logs `trigger not configured`, and makes no call.
+- **Token and Fire URL:** the token is the systemd credential `/etc/credstore/fleet-bus.wake-token`, owned by root, mode 0600, holding only the token. The Fire URL, which carries the trigger id, is in `/etc/fleet-bus/wake.env` as `FLEET_BUS_WAKE_URL=<Fire URL>`. Only the account owner writes them. If either is missing, the bus starts, logs `trigger not configured`, and makes no call.
 - **Egress:** the drop-in opens outbound traffic only to Anthropic's API ranges.
 
 Install:
@@ -190,13 +190,13 @@ install -o root -g root -m 0644 fleet-bus-wake.conf /etc/systemd/system/fleet-bu
 systemctl daemon-reload && systemctl restart fleet-bus
 ```
 
-Set or rotate the token. Create it in claude.ai/code/routines: open the routine, choose Edit, then go to Trigger > API > Generate token. The token is shown once. Then run:
+Set or rotate the token. In claude.ai/code/routines, open the routine, choose Edit, then go to Trigger > API. Copy the Fire URL, then click Generate token. The token is shown once. Then run the command below. It asks for both and hides the token as you type:
 
 ```sh
-sudo bash -c 'umask 077; read -rsp "Routine token: " t; echo; printf "%s\n" "$t" > /etc/credstore/fleet-bus.wake-token; unset t; systemctl restart fleet-bus && echo saved'
+sudo bash -c 'umask 077; read -rp "Fire URL: " u; read -rsp "Routine token: " t; echo; printf "FLEET_BUS_WAKE_URL=%s\n" "$u" > /etc/fleet-bus/wake.env; printf "%s\n" "$t" > /etc/credstore/fleet-bus.wake-token; unset t; systemctl restart fleet-bus && echo saved'
 ```
 
-To turn the wake-up off, delete `wake.conf` and the token file, then run `daemon-reload` and restart the bus.
+To turn the wake-up off, delete `wake.conf`, `wake.env` and the token file, then run `daemon-reload` and restart the bus.
 
 ## Rotate or revoke a key
 
