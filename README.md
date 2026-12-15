@@ -174,14 +174,15 @@ Expected response is `{"ok":true}`. Use the client `whoami` to verify a lane key
 
 ## Routine wake-up (optional)
 
-The bus can fire one lane's claude.ai routine, through its API trigger, when a message lands for that lane. The routine then polls its lane. `fleet-bus-wake.conf` sets this up for `kaliclaude-cloud`.
+The bus can fire a lane's claude.ai routine, through its API trigger, when a message lands for that lane. The routine then polls its lane. `fleet-bus-wake.conf` sets this up for `kaliclaude-cloud` and `joric-duet`.
 
-- **What wakes it:** only messages for `FLEET_BUS_WAKE_LANE`, and never `fyi` or `ack` messages.
-- **Batching:** messages within 5 seconds of each other make one call, and calls are at least 2 minutes apart. Each routine accepts at most 30 fires per hour. After a 429 response, the bus waits as long as `Retry-After` says.
+- **What wakes it:** only messages for a lane in `FLEET_BUS_WAKE_LANES` (comma-separated) or the older single `FLEET_BUS_WAKE_LANE`, and never `fyi` or `ack` messages.
+- **Batching:** per lane, messages within 5 seconds of each other make one call, and calls are at least 2 minutes apart. Each routine accepts at most 30 fires per hour. After a 429 response, that lane waits as long as `Retry-After` says. Lanes never hold each other up.
 - **Payload:** `{"text": "<message id>"}`. No subject or body ever leaves the box.
-- **Log:** one line per call, `fleet-bus wake: status <code>` or `failed (<error name>)`. The token and URL are never logged.
-- **Token and Fire URL:** the token is the systemd credential `/etc/credstore/fleet-bus.wake-token`, owned by root, mode 0600, holding only the token. The Fire URL, which carries the trigger id, is in `/etc/fleet-bus/wake.env` as `FLEET_BUS_WAKE_URL=<Fire URL>`. Only the account owner writes them. If either is missing, the bus starts, logs `trigger not configured`, and makes no call.
+- **Log:** one line per call, `fleet-bus wake: <lane> status <code>` or `<lane> failed (<error name>)`. The token and URL are never logged.
+- **Token and Fire URL, per lane:** the token is the systemd credential `/etc/credstore/fleet-bus.wake-token.<lane>`, owned by root, mode 0600, holding only the token. The Fire URL, which carries the trigger id, is `FLEET_BUS_WAKE_URL_<LANE>` (lane in upper case, `-` as `_`, for example `FLEET_BUS_WAKE_URL_JORIC_DUET`) in `/etc/fleet-bus/wake-<lane>.env`. The older unscoped `FLEET_BUS_WAKE_URL` in `/etc/fleet-bus/wake.env` and `/etc/credstore/fleet-bus.wake-token` still work, for `FLEET_BUS_WAKE_LANE` (`kaliclaude-cloud`) only. Only the account owner writes them. If a lane is missing either, the bus starts, logs `<lane> trigger not configured`, and makes no call for that lane.
 - **Egress:** the drop-in opens outbound traffic only to Anthropic's API ranges.
+- **New lane:** add it to `FLEET_BUS_WAKE_LANES`, and add an `EnvironmentFile=-` line for its env file and an `ImportCredential=` line for its token to the drop-in.
 
 Install:
 
@@ -196,7 +197,13 @@ Set or rotate the token. In claude.ai/code/routines, open the routine, choose Ed
 sudo bash -c 'umask 077; read -rp "Fire URL: " u; read -rsp "Routine token: " t; echo; printf "FLEET_BUS_WAKE_URL=%s\n" "$u" > /etc/fleet-bus/wake.env; printf "%s\n" "$t" > /etc/credstore/fleet-bus.wake-token; unset t; systemctl restart fleet-bus && echo saved'
 ```
 
-To turn the wake-up off, delete `wake.conf`, `wake.env` and the token file, then run `daemon-reload` and restart the bus.
+That writes `kaliclaude-cloud`'s files. For `joric-duet`:
+
+```sh
+sudo bash -c 'umask 077; read -rp "Fire URL: " u; read -rsp "Routine token: " t; echo; printf "FLEET_BUS_WAKE_URL_JORIC_DUET=%s\n" "$u" > /etc/fleet-bus/wake-joric-duet.env; printf "%s\n" "$t" > /etc/credstore/fleet-bus.wake-token.joric-duet; unset t; systemctl restart fleet-bus && echo saved'
+```
+
+To turn one lane's wake-up off, delete its env file and token file, then restart the bus. To turn it all off, delete `wake.conf`, every `wake*.env` and every `fleet-bus.wake-token*` file, then run `daemon-reload` and restart the bus.
 
 ## Rotate or revoke a key
 
