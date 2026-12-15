@@ -175,20 +175,40 @@ async function jsonBody(req, audit) {
   return value;
 }
 
-// Fires one lane's claude.ai routine (its API trigger) when work lands for that lane. The token is
-// the systemd credential fleet-bus.wake-token; without it nothing is called. The call carries only
-// the message id, and the log only the HTTP status.
+// Fires a lane's claude.ai routine (its API trigger) when work lands for that lane. The lanes are
+// FLEET_BUS_WAKE_LANES (comma-separated) plus the older single FLEET_BUS_WAKE_LANE. Each lane has its
+// own Fire URL, FLEET_BUS_WAKE_URL_<LANE> (upper case, - as _), and its own token, the systemd
+// credential fleet-bus.wake-token.<lane>. The unscoped FLEET_BUS_WAKE_URL and fleet-bus.wake-token
+// belong only to FLEET_BUS_WAKE_LANE. A lane missing either calls nothing. Each lane batches and
+// spaces its calls on its own. The call carries only the message id, and the log only the lane and
+// the HTTP status.
 const WAKE_DELAY = 5000; // messages this close together make one call
 const WAKE_GAP = 2 * MINUTE; // a routine accepts at most 30 fires per hour
 
 function wakeHook(credentials) {
-  const lane = process.env.FLEET_BUS_WAKE_LANE;
-  const url = process.env.FLEET_BUS_WAKE_URL;
-  if (!lane) return () => {};
-  let token;
-  try {
-    if (credentials) token = readFileSync(join(credentials, 'fleet-bus.wake-token'), 'utf8').trim();
-  } catch { /* fails closed below */ }
+  const legacy = process.env.FLEET_BUS_WAKE_LANE?.trim();
+  const lanes = new Set([legacy, ...(process.env.FLEET_BUS_WAKE_LANES ?? '').split(',').map((lane) => lane.trim())]);
+  const token = (name) => {
+    try {
+      return credentials ? readFileSync(join(credentials, name), 'utf8').trim() : undefined;
+    } catch { /* fails closed */ }
+  };
+  const wakers = new Map();
+  for (const lane of lanes) {
+    if (!lane) continue;
+    if (!matches(LANE, lane)) {
+      console.log('fleet-bus wake: ignoring an invalid lane name');
+      continue;
+    }
+    const url = process.env[`FLEET_BUS_WAKE_URL_${lane.toUpperCase().replaceAll('-', '_')}`] ??
+      (lane === legacy ? process.env.FLEET_BUS_WAKE_URL : undefined);
+    wakers.set(lane, laneWake(lane, url, token(`fleet-bus.wake-token.${lane}`) ??
+      (lane === legacy ? token('fleet-bus.wake-token') : undefined)));
+  }
+  return (msg) => wakers.get(msg.to)?.(msg);
+}
+
+function laneWake(lane, url, token) {
   const configured = matches(/^https?:\/\/\S+$/, url) && matches(/^[\x21-\x7e]{20,1000}$/, token);
   console.log(`fleet-bus wake: ${lane} trigger ${configured ? 'configured' : 'not configured'}`);
   let last = -Infinity;
@@ -198,7 +218,7 @@ function wakeHook(credentials) {
   async function fire() {
     timer = undefined;
     last = Date.now();
-    if (!configured) return console.log('fleet-bus wake: trigger not configured');
+    if (!configured) return console.log(`fleet-bus wake: ${lane} trigger not configured`);
     try {
       const response = await fetch(url, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
@@ -207,13 +227,13 @@ function wakeHook(credentials) {
       });
       await response.body?.cancel();
       if (response.status === 429) hold = Date.now() + Math.min(3600, Number(response.headers.get('retry-after')) || 600) * 1000;
-      console.log(`fleet-bus wake: status ${response.status}`);
+      console.log(`fleet-bus wake: ${lane} status ${response.status}`);
     } catch (error) {
-      console.error(`fleet-bus wake: failed (${error.name})`);
+      console.error(`fleet-bus wake: ${lane} failed (${error.name})`);
     }
   }
   return (msg) => {
-    if (msg.to !== lane || msg.type === 'fyi' || msg.type === 'ack') return;
+    if (msg.type === 'fyi' || msg.type === 'ack') return;
     latest = msg.id;
     if (timer) return;
     const now = Date.now();

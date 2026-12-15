@@ -543,18 +543,21 @@ try {
     let raw = '';
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {
-      fires.push({ auth: req.headers.authorization, version: req.headers['anthropic-version'], body: JSON.parse(raw) });
+      fires.push({ path: req.url, auth: req.headers.authorization, version: req.headers['anthropic-version'], body: JSON.parse(raw) });
       res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"type":"routine_fire"}');
     });
   });
   await new Promise((resolve) => routine.listen(0, '127.0.0.1', resolve));
+  routine.unref();
+  const fireUrl = (trigger) => `http://127.0.0.1:${routine.address().port}/v1/claude_code/routines/${trigger}/fire`;
+  const logged = (line) => stdout.split(`fleet-bus wake: ${line}\n`).length - 1;
   const creds = join(temp, 'creds');
   await mkdir(creds);
   await writeFile(join(creds, 'keys.json'), await readFile(keysFile));
   const wakeToken = `sk-ant-oat01-${randomBytes(24).toString('base64url')}`;
   const wakeEnv = {
     ...env, CREDENTIALS_DIRECTORY: creds, FLEET_BUS_WAKE_LANE: 'kalidot',
-    FLEET_BUS_WAKE_URL: `http://127.0.0.1:${routine.address().port}/v1/claude_code/routines/trig_test/fire`,
+    FLEET_BUS_WAKE_URL: fireUrl('trig_test'),
   };
   const burst = async () => {
     const ids = [];
@@ -567,20 +570,57 @@ try {
   };
   await stop();
   await start(wakeEnv);
-  assert.match(stdout, /fleet-bus wake: kalidot trigger not configured/);
+  assert.equal(logged('kalidot trigger not configured'), 1);
   await burst();
   assert.equal(fires.length, 0);
-  assert.match(stdout, /fleet-bus wake: trigger not configured\n/);
+  assert.equal(logged('kalidot trigger not configured'), 2);
   await stop();
   await writeFile(join(creds, 'fleet-bus.wake-token'), wakeToken + '\n', { mode: 0o600 });
   await start(wakeEnv);
-  assert.match(stdout, /fleet-bus wake: kalidot trigger configured/);
+  assert.equal(logged('kalidot trigger configured'), 1);
   const ids = await burst();
-  routine.close();
-  assert.deepEqual(fires, [{ auth: `Bearer ${wakeToken}`, version: '2023-06-01', body: { text: ids[3] } }]);
-  assert.match(stdout, /fleet-bus wake: status 200\n/);
+  const legacyFire = { path: '/v1/claude_code/routines/trig_test/fire', auth: `Bearer ${wakeToken}`, version: '2023-06-01', body: { text: ids[3] } };
+  assert.deepEqual(fires, [legacyFire]);
+  assert.equal(logged('kalidot status 200'), 1);
   assert.ok(!stdout.includes(wakeToken) && !stdout.includes(markerSubject) && !stdout.includes('trig_test'));
   pass('wake hook: fails closed without a token, one call per burst for its lane, message id only, status-only log');
+
+  // Several lanes: each has its own Fire URL and token and batches and spaces its calls on its own.
+  // The unscoped URL and token stay with FLEET_BUS_WAKE_LANE and never reach another lane. main-a's
+  // inbox is full from the cap check above, so it only shows the startup line.
+  const laneToken = `sk-ant-oat01-${randomBytes(24).toString('base64url')}`;
+  const otherToken = `sk-ant-oat01-${randomBytes(24).toString('base64url')}`;
+  await writeFile(join(creds, 'fleet-bus.wake-token.mo'), laneToken + '\n', { mode: 0o600 });
+  await writeFile(join(creds, 'fleet-bus.wake-token.main-a'), otherToken + '\n', { mode: 0o600 });
+  await stop();
+  await start({
+    ...wakeEnv, FLEET_BUS_WAKE_LANES: ' kalidot,mo, main-a,outside,Bad/Lane,',
+    FLEET_BUS_WAKE_URL_MO: fireUrl('trig_lane'), FLEET_BUS_WAKE_URL_OUTSIDE: fireUrl('trig_outside'),
+  });
+  assert.equal(logged('kalidot trigger configured'), 1);
+  assert.equal(logged('mo trigger configured'), 1);
+  assert.equal(logged('main-a trigger not configured'), 1, 'a token without a URL, and the unscoped URL is not its own');
+  assert.equal(logged('outside trigger not configured'), 1, 'a URL without a token, and the unscoped token is not its own');
+  assert.equal(logged('ignoring an invalid lane name'), 1);
+  const kalidotFirst = (await expectStatus(send('mo', { to: 'kalidot' }), 200)).data.ids[0];
+  await expectStatus(send('mo', { to: 'outside' }), 200);
+  await sleep(6500);
+  const kalidotFire = { ...legacyFire, body: { text: kalidotFirst } };
+  assert.deepEqual(fires.slice(1), [kalidotFire]);
+  assert.equal(logged('outside trigger not configured'), 2);
+  const laneFirst = (await expectStatus(send('main-a', { to: 'mo' }), 200)).data.ids[0];
+  await expectStatus(send('mo', { to: 'kalidot' }), 200);
+  await sleep(6500);
+  assert.deepEqual(fires.slice(1), [kalidotFire, {
+    path: '/v1/claude_code/routines/trig_lane/fire', auth: `Bearer ${laneToken}`, version: '2023-06-01', body: { text: laneFirst },
+  }], 'mo fires while kalidot waits out its own 2-minute gap');
+  assert.equal(logged('kalidot status 200'), 1);
+  assert.equal(logged('mo status 200'), 1);
+  for (const secret of [wakeToken, laneToken, otherToken, 'trig_', markerSubject]) assert.ok(!stdout.includes(secret));
+  await stop();
+  await start({ ...wakeEnv, FLEET_BUS_WAKE_LANE: '', FLEET_BUS_WAKE_LANES: 'kalidot' });
+  assert.equal(logged('kalidot trigger not configured'), 1, 'the unscoped URL and token need FLEET_BUS_WAKE_LANE');
+  pass('wake hook: several lanes each with their own URL, token and timers, fail closed per lane, no cross-lane leakage');
   console.log(`selfcheck: all ${checks} checks passed`);
 } finally {
   await stop();
